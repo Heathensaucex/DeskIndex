@@ -13,9 +13,9 @@ import subprocess
 import sys
 
 if __package__:
-    from .search import Documents, Index, fingerprint, library_root, local_answer
+    from .search import Documents, Index, fingerprint, group_topics, library_root, local_answer
 else:
-    from search import Documents, Index, fingerprint, library_root, local_answer
+    from search import Documents, Index, fingerprint, group_topics, library_root, local_answer
 
 
 def library_menu(parent, home, active):
@@ -80,6 +80,73 @@ For two glasses, combine the juice of one lemon with two cups of cold water. Add
 BG, PANEL, TEXT, MINT = "#10141c", "#192231", "#edf2fa", "#80e1cf"
 
 
+def topic_browser(parent, groups):
+    if not groups:
+        messagebox.showinfo("Categories", "Add a note or import a file to get started.", parent=parent)
+        return
+    window = tk.Toplevel(parent)
+    window.title("Categories - " + parent.title())
+    window.geometry("850x540")
+    window.minsize(540, 340)
+    window.configure(bg=BG, padx=14, pady=12)
+    window.columnconfigure(1, weight=1)
+    window.rowconfigure(1, weight=1)
+    window.rowconfigure(2, weight=2)
+    names = list(groups)
+    summary = f"{len(names)} categories   /   {sum(map(len, groups.values()))} entries"
+    tk.Label(window, text=summary, bg=BG, fg=MINT, font=("Segoe UI", 12, "bold")).grid(
+        row=0, columnspan=2, sticky="w", pady=(0, 10))
+
+    def listing(column, span):
+        frame = tk.Frame(window, bg=PANEL)
+        frame.grid(row=1, column=column, rowspan=span, sticky="nsew", padx=(0 if not column else 10, 0))
+        bar = tk.Scrollbar(frame)
+        bar.pack(side="right", fill="y")
+        box = tk.Listbox(frame, bg=PANEL, fg=TEXT, selectbackground=MINT, selectforeground=BG,
+                         exportselection=False, relief="flat", font=("Segoe UI", 11),
+                         width=24, height=6, yscrollcommand=bar.set)
+        box.pack(fill="both", expand=True)
+        bar.configure(command=box.yview)
+        return box
+
+    categories = listing(0, 2)
+    entries = listing(1, 1)
+    preview = scrolledtext.ScrolledText(window, bg=PANEL, fg=TEXT, wrap="word", relief="flat",
+                                        font=("Segoe UI", 11), width=1, height=8, padx=12, pady=10)
+    preview.grid(row=2, column=1, sticky="nsew", padx=(10, 0), pady=(10, 0))
+    preview.tag_configure("source", foreground=MINT)
+    current = []
+
+    def read(event=None):
+        if entries.curselection():
+            row = current[entries.curselection()[0]]
+            preview.configure(state="normal")
+            preview.delete("1.0", "end")
+            preview.insert("end", row["heading"] + "\n" + row["source"] + "\n\n", "source")
+            preview.insert("end", row["content"])
+            preview.configure(state="disabled")
+            preview.yview_moveto(0)
+
+    def select(event=None):
+        if categories.curselection():
+            current[:] = groups[names[categories.curselection()[0]]]
+            entries.delete(0, "end")
+            for row in current:
+                entries.insert("end", row["heading"] + "  /  " + row["source"])
+            entries.selection_set(0)
+            entries.yview_moveto(0)
+            read()
+
+    for name in names:
+        categories.insert("end", f"{len(groups[name])}   {name}")
+    categories.bind("<<ListboxSelect>>", select)
+    entries.bind("<<ListboxSelect>>", read)
+    categories.selection_set(0)
+    select()
+    window.bind("<Escape>", lambda event: window.destroy())
+    return window
+
+
 class DeskIndex:
     def __init__(self, root, folder, name='Default'):
         self.root, self.folder = root, folder
@@ -119,6 +186,7 @@ class DeskIndex:
         self.tabs = {}
         for name in ("All", "Favorites", "Recent"):
             self.tabs[name] = self.button(nav, name, lambda n=name: self.switch(n))
+        self.button(nav, "Categories", lambda: topic_browser(root, group_topics(self.records)))
         actions = self.row()
         self.button(actions, "+ Note", self.compose)
         self.button(actions, "Import files", self.import_files)

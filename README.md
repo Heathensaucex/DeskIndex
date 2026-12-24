@@ -57,6 +57,15 @@ The original notebook stays in **Default**. Each library has its own notes, sear
 index, stars and recent entries. They share the same operating system account.
 File monitoring reuses parsed sections when file size and modification time match.
 
+## Categories
+
+Select **Categories** to browse sections by topic and read the source text.
+The list is calculated offline when opened. Reopen it after editing or importing.
+Headings, keywords, repeated words and terms shared between sections influence
+the suggested labels. To set a specific label, put a line such as
+`Category: Garden planning` in the section body. Suggestions may change as the
+collection grows. Browsing never rewrites the original files.
+
 ## Optional local answers
 
 Enter a question and select **Ask locally** to preview numbered passages. Search and preview need no model. Only the separate send button submits the question, source names, headings and excerpts to a server you operate on 127.0.0.1 port 8080. It must implement POST /v1/chat/completions, accept the model alias `local` and run without authentication. No model is bundled. Use a trusted local server that does not forward prompts.

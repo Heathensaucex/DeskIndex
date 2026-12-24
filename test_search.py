@@ -48,6 +48,21 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(index.sync(docs.read(fingerprint(self.folder))), (0, 1))
         self.assertFalse(index.search("Saffron"))
 
+    def test_categories(self):
+        from search import group_topics
+        def note(title, text="", keywords=""):
+            return dict(source="field.md", heading=title, content=text, keywords=keywords)
+        rows = [note("Winter garden"), note("Summer garden"), note("Sky", "Category: Night sky"),
+                note("Stars", "Category: night sky"), note("123", "!!!"), note("Lake", keywords="Fishing")]
+        groups = group_topics(rows)
+        self.assertEqual(groups["Garden"], rows[:2])
+        self.assertEqual(groups["Night sky"], rows[2:4])
+        self.assertEqual(groups["Uncategorized"], [rows[4]])
+        self.assertEqual(groups["Fishing"], [rows[5]])
+        self.assertEqual(sum(map(len, groups.values())), len(rows))
+        self.assertEqual(group_topics([]), {})
+        self.assertNotIn("Garden", group_topics(rows[2:]))
+
     def test_rank(self):
         self.assertEqual(self.titles("mint")[0], "Mint lemonade")
 

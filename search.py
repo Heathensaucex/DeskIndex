@@ -303,3 +303,50 @@ def local_answer(question, results):
     if not refs or any(not 1 <= int(n) <= len(results) for n in refs):
         return "Missing or invalid references. Please read the passages below."
     return answer
+
+def group_topics(records):
+    """Group each section once, preferring authored categories and shared terms."""
+    from collections import Counter, defaultdict
+
+    ignored = STOPWORDS | set("from into then when your their here there these also only more each some other using use with will all any new out one two first than after before should must may see can click step steps guide notes note file text image keywords category section information details https http www com png".split())
+
+    def terms(text):
+        return [word for word in words(text) if 3 <= len(word) <= 32
+                and word.isalpha() and word not in ignored]
+
+    pending = []
+    frequency = Counter()
+    groups = defaultdict(list)
+    for row in records:
+        body = row["content"]
+        explicit = re.search(r"(?im)^category:[ \t]*([^\r\n]{1,64})\r?$", body)
+        label = (row.get("category") or (explicit[1] if explicit else "")).strip()
+        if label:
+            groups[label.casefold()].append((label, row))
+            continue
+        title = row["heading"]
+        if title == row["source"]:
+            title = Path(title).stem
+        scores = Counter()
+        for field, weight in ((row.get("keywords", ""), 6), (title, 5)):
+            for term in dict.fromkeys(terms(field)):
+                scores[term] += weight
+        fallback = not scores
+        for term, count in Counter(terms(body[:6000])).most_common(24):
+            if count > 1 or term in scores or fallback:
+                scores[term] += min(count, 4)
+        pending.append((row, scores))
+        frequency.update(scores.keys())
+
+    for row, scores in pending:
+        def rank(term):
+            count = frequency[term]
+            common = len(pending) >= 5 and count > len(pending) * 0.8
+            return scores[term] + (0 if common else min(count - 1, 3) * 4)
+        key = max(scores, key=rank, default="uncategorized")
+        groups[key].append((key.capitalize(), row))
+
+    result = {}
+    for key, entries in sorted(groups.items(), key=lambda pair: (-len(pair[1]), pair[0])):
+        result.setdefault(entries[0][0], []).extend(row for _, row in entries)
+    return result
