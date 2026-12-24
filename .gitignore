@@ -1,0 +1,6 @@
+*
+!/.gitignore
+!/README.md
+!/deskindex.py
+!/search.py
+!/test_search.py
