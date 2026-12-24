@@ -49,6 +49,14 @@ print(index.search("cycle"))
 print(index.search("pump", limit=3, evidence=True))
 ```
 
+## Libraries
+
+Use **New library** from **Libraries** to start an empty collection in a separate window.
+Open it again from **Libraries**. The title shows which library receives imports.
+The original notebook stays in **Default**. Each library has its own notes, search
+index, stars and recent entries. They share the same operating system account.
+File monitoring reuses parsed sections when file size and modification time match.
+
 ## Optional local answers
 
 Enter a question and select **Ask locally** to preview numbered passages. Search and preview need no model. Only the separate send button submits the question, source names, headings and excerpts to a server you operate on 127.0.0.1 port 8080. It must implement POST /v1/chat/completions, accept the model alias `local` and run without authentication. No model is bundled. Use a trusted local server that does not forward prompts.

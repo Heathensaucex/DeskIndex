@@ -1,3 +1,5 @@
+from dataclasses import dataclass
+from typing import TypedDict
 import hashlib
 import json
 import difflib
@@ -216,11 +218,56 @@ class Index:
             return results
 
 
+def library_root(home, name):
+    if name == "Default":
+        return home
+    if not re.fullmatch(r"[\w-][\w -]{0,39}", name) or name.endswith(" ") or name.casefold() == "default":
+        raise ValueError("Use 1 to 40 letters, numbers, spaces, underscores or dashes.")
+    parent = home / "libraries"
+    folder = parent / ("lib-" + name)
+    if parent.resolve() != home.resolve() / "libraries" or folder.resolve() != parent.resolve() / folder.name:
+        raise ValueError("Linked libraries are unsupported.")
+    return folder
+
+
+class Section(TypedDict):
+    source: str
+    heading: str
+    keywords: str
+    content: str
+
+
+@dataclass(frozen=True)
+class Document:
+    source: str
+    sections: tuple[Section, ...]
+
+    @classmethod
+    def read(cls, path, parser=_split_markdown_sections, errors="strict"):
+        text = path.read_text(encoding="utf-8-sig", errors=errors)
+        return cls(path.name, tuple(parser(text, path.name)))
+
+
+class Documents:
+    """Reuse parsed sections for unchanged files between refreshes."""
+
+    def __init__(self, folder, parser=_split_markdown_sections, errors="strict"):
+        self.errors = errors
+        self.folder = folder
+        self.parser = parser
+        self.cache = {}
+
+    def read(self, snapshot):
+        current = {}
+        for stamp in snapshot:
+            current[stamp] = self.cache.get(stamp) or Document.read(self.folder / stamp[0], self.parser, self.errors)
+        self.cache = current
+        return [section for doc in current.values() for section in doc.sections]
+
+
 def load_notes(notes_dir):
     notes_dir.mkdir(parents=True, exist_ok=True)
-    records = []
-    for name, _, _ in fingerprint(notes_dir):
-        records.extend(_split_markdown_sections((notes_dir / name).read_text(encoding="utf-8-sig"), name))
+    records = Documents(notes_dir).read(fingerprint(notes_dir))
     Index(notes_dir.parent / "passages.sqlite").sync(records)
     return records
 

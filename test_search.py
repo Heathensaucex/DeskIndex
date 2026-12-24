@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 
 from deskindex import SAMPLES
-from search import Index, load_notes, local_answer, search_notes
+from search import Documents, fingerprint, library_root, Index, load_notes, local_answer, search_notes
 from unittest.mock import patch
 
 
@@ -19,6 +19,34 @@ class IndexTests(unittest.TestCase):
 
     def titles(self, query):
         return [row["heading"] for row in search_notes(self.records, query, self.folder)]
+
+    def test_library_boundaries(self):
+        home = self.folder.parent
+        self.assertEqual(home, library_root(home, "Default"))
+        for name in ("..", "a/b", "a\\b", "", "default", "a "):
+            with self.assertRaises(ValueError):
+                library_root(home, name)
+        other = library_root(home, "Night sky") / "notes"
+        other.mkdir(parents=True)
+        (other / self.file.name).write_text("# Planets\nNeptune", encoding="utf-8")
+        rows = load_notes(other)
+        self.assertTrue(search_notes(rows, "Neptune", other))
+        self.assertFalse(search_notes(rows, "mint", other))
+        self.assertFalse(self.titles("Neptune"))
+        self.assertTrue(self.titles("mint"))
+
+    def test_reuse_and_removal(self):
+        docs = Documents(self.folder)
+        original = docs.read(fingerprint(self.folder))
+        extra = self.folder / "extra.txt"
+        extra.write_text("Saffron", encoding="utf-8")
+        rows = docs.read(fingerprint(self.folder))
+        self.assertIs(rows[0], original[0])
+        index = Index(self.folder.parent / "passages.sqlite")
+        self.assertEqual(index.sync(rows), (1, 0))
+        extra.unlink()
+        self.assertEqual(index.sync(docs.read(fingerprint(self.folder))), (0, 1))
+        self.assertFalse(index.search("Saffron"))
 
     def test_rank(self):
         self.assertEqual(self.titles("mint")[0], "Mint lemonade")

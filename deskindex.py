@@ -8,7 +8,57 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, scrolledtext, filedialog
 
-from search import Index, fingerprint, load_notes, local_answer
+from tkinter import simpledialog
+import subprocess
+import sys
+
+if __package__:
+    from .search import Documents, Index, fingerprint, library_root, local_answer
+else:
+    from search import Documents, Index, fingerprint, library_root, local_answer
+
+
+def library_menu(parent, home, active):
+    menu = tk.Menu(parent, tearoff=False)
+
+    def launch(name):
+        command = [sys.executable]
+        if not getattr(sys, "frozen", False):
+            command.append(str(Path(sys.argv[0]).resolve()))
+        subprocess.Popen([*command, "--library", name])
+
+    def create():
+        name = simpledialog.askstring("New library", "Library name", parent=parent)
+        if name is None:
+            return
+        try:
+            name = name.strip()
+            folder = library_root(home, name)
+            if name == "Default" or name.casefold() in {n.casefold() for n in names()}:
+                raise ValueError("Choose a different library name.")
+            folder.mkdir(parents=True)
+            launch(name)
+        except (ValueError, OSError) as error:
+            messagebox.showerror("Cannot create library", str(error), parent=parent)
+
+    def names():
+        for path in sorted((home / "libraries").glob("lib-*")):
+            try:
+                if path.is_dir() and library_root(home, path.name[4:]) == path:
+                    yield path.name[4:]
+            except (ValueError, OSError):
+                continue
+
+    def populate():
+        menu.delete(0, "end")
+        menu.add_command(label="New library...", command=create)
+        menu.add_separator()
+        for name in ["Default", *names()]:
+            menu.add_command(label=name, state="disabled" if name == active else "normal",
+                             command=lambda value=name: launch(value))
+
+    menu.configure(postcommand=populate)
+    return menu
 
 SAMPLES = """# Blue hour photography
 Keywords: light, camera, guide
@@ -31,9 +81,9 @@ BG, PANEL, TEXT, MINT = "#10141c", "#192231", "#edf2fa", "#80e1cf"
 
 
 class DeskIndex:
-    def __init__(self, root, folder):
+    def __init__(self, root, folder, name='Default'):
         self.root, self.folder = root, folder
-        root.title("DeskIndex")
+        root.title(f"DeskIndex - {name}")
         root.geometry("860x640")
         root.minsize(460, 360)
         root.configure(bg=BG, padx=18, pady=14)
@@ -44,10 +94,16 @@ class DeskIndex:
         self.query.trace_add("write", self.delay)
         if not folder.exists():
             folder.mkdir(parents=True)
-            (folder / "Fieldbook.md").write_text(SAMPLES, encoding="utf-8")
+            if name == "Default":
+                (folder / "Fieldbook.md").write_text(SAMPLES, encoding="utf-8")
         with closing(sqlite3.connect(folder.parent / "library.sqlite")) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS saved(source, title, seen, star DEFAULT 0, PRIMARY KEY(source,title))")
         header = self.row()
+        home = folder.parent if name == "Default" else folder.parents[2]
+        picker = tk.Menubutton(header, text="Libraries", bg=PANEL, fg=MINT, padx=8)
+        picker.configure(menu=library_menu(picker, home, name))
+        picker.pack(side="right")
+        self.documents = Documents(folder)
         self.button(header, "Reload", self.reload, "right")
         self.button(header, "A+", lambda: self.zoom(1), "right")
         self.button(header, "A−", lambda: self.zoom(-1), "right")
@@ -201,7 +257,9 @@ class DeskIndex:
     def reload(self):
         try:
             snapshot = fingerprint(self.folder)
-            self.records = load_notes(self.folder)
+            records = self.documents.read(snapshot)
+            self.index.sync(records)
+            self.records = records
             self.snapshot = snapshot
             self.render()
         except (UnicodeError, OSError, sqlite3.Error):
@@ -282,8 +340,9 @@ class DeskIndex:
 if __name__ == "__main__":
     window = tk.Tk()
     try:
-        DeskIndex(window, Path.home() / ".deskindex" / "notes")
-    except (OSError, sqlite3.Error) as error:
+        name = sys.argv[2] if sys.argv[1:2] == ["--library"] and len(sys.argv) == 3 else "Default"
+        DeskIndex(window, library_root(Path.home() / ".deskindex", name) / "notes", name)
+    except (ValueError, OSError, sqlite3.Error) as error:
         messagebox.showerror("Could not open the local index", str(error))
         window.destroy()
     else:
