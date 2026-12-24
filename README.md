@@ -23,16 +23,37 @@ Press **Ctrl+L** to select the search and **Esc** to clear it. Click a section t
 
 ## Index your own files
 
-Place UTF-8 `.md` or `.txt` files directly in `~/.deskindex/notes/` and click **Reload**. Headings with one to three hash marks divide files into searchable sections. An optional `Keywords:` line adds search terms without cluttering the reading view. Use distinct headings in each file because favorites use the filename and heading as their key.
+Use **+ Note** to paste or write a titled note. **Import files** copies one or more files into your personal folder, skipping existing filenames. Editing the original after import does not edit the copy.
+
+You can also place UTF-8 `.md` or `.txt` files directly in `~/.deskindex/notes/` and wait about three seconds or click **Reload**. Headings with one to three hash marks divide files into searchable sections. An optional `Keywords:` line adds search terms without cluttering the reading view. Use distinct headings in each file because favorites use the filename and heading as their key.
 
 ## How the engine works
 
-1. A fingerprint of filenames, sizes and modification times tells the loader when to rebuild the SQLite index.
+1. A file watcher checks names, sizes and modification times. SQLite compares section fingerprints on refresh and replaces changed or deleted sections in one transaction. The spelling dictionary is rebuilt when sections change.
 2. A Porter-tokenized FTS5 table handles stems and prefixes. BM25 weights headings six times and keywords four times as heavily as body text.
-3. A second trigram index catches partial words. A broader query adds synonyms. Results are merged in that order, with duplicate sections removed.
+3. The engine tries direct matches, synonyms, spelling corrections and trigram substrings before broader matches. Quoted phrases bypass the expansion steps.
 4. A 160 ms typing delay limits repeated searches. The desktop view renders the top 60 sections.
 
 The index and reading history live in local SQLite files under `~/.deskindex/`. The index includes a plaintext copy of indexed content. Reload after removing a document to refresh search results.
+
+## Use the index as a template
+
+Run this from the source directory. Each call to `sync` describes the entire collection. Omitted sections are removed from that index.
+
+```python
+from search import Index
+
+index = Index("example.sqlite", synonyms={"cycle": ["bike", "bicycle"]})
+index.sync([{"source": "journal", "heading": "Bike trip", "content": "Pack a pump."}])
+print(index.search("cycle"))
+print(index.search("pump", limit=3, evidence=True))
+```
+
+## Optional local answers
+
+Enter a question and select **Ask locally** to preview numbered passages. Search and preview need no model. Only the separate send button submits the question, source names, headings and excerpts to a server you operate on 127.0.0.1 port 8080. It must implement POST /v1/chat/completions, accept the model alias `local` and run without authentication. No model is bundled. Use a trusted local server that does not forward prompts.
+
+The app requests bracketed citations and flags missing or out-of-range references. Check the passages for accuracy. A valid number alone cannot establish support.
 
 ## Tests
 

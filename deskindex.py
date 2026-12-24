@@ -1,12 +1,14 @@
 """DeskIndex desktop search. All user data stays in the home directory."""
 from contextlib import closing
 import re
+import threading
+from uuid import uuid4
 import sqlite3
 import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox, scrolledtext
+from tkinter import messagebox, scrolledtext, filedialog
 
-from search import load_notes, search_notes
+from search import Index, fingerprint, load_notes, local_answer
 
 SAMPLES = """# Blue hour photography
 Keywords: light, camera, guide
@@ -61,6 +63,10 @@ class DeskIndex:
         self.tabs = {}
         for name in ("All", "Favorites", "Recent"):
             self.tabs[name] = self.button(nav, name, lambda n=name: self.switch(n))
+        actions = self.row()
+        self.button(actions, "+ Note", self.compose)
+        self.button(actions, "Import files", self.import_files)
+        self.button(actions, "Ask locally", self.ask, "right")
         self.status = tk.Label(root, bg=BG, fg=MINT, anchor="w", font=("Segoe UI", 10))
         self.status.pack(fill="x", pady=7)
         self.box = scrolledtext.ScrolledText(root, bg=PANEL, fg=TEXT, wrap="word",
@@ -72,7 +78,108 @@ class DeskIndex:
         self.box.tag_bind("star", "<Button-1>", self.star)
         self.box.bind("<Button-1>", self.read, add="+")
         self.zoom(0)
+        self.index = Index(folder.parent / "passages.sqlite")
+        self.snapshot = None
+        self.records = []
         self.reload()
+        root.after(3000, self.watch)
+
+    def compose(self):
+        window = tk.Toplevel(self.root)
+        window.title("Paste or write a note")
+        window.configure(bg=BG, padx=14, pady=12)
+        title = tk.Entry(window, font=("Segoe UI", 13), bg=PANEL, fg=TEXT, insertbackground=MINT)
+        tk.Label(window, text="Title", bg=BG, fg=MINT).pack(anchor="w")
+        title.pack(fill="x", ipady=5)
+        title.focus_set()
+        body = scrolledtext.ScrolledText(window, font=("Segoe UI", 12), width=52, height=14,
+                                        bg=PANEL, fg=TEXT, insertbackground=MINT, wrap="word")
+        body.pack(expand=True, fill="both", pady=10)
+
+        def save():
+            text = body.get("1.0", "end").strip()
+            if not text or not title.get().strip():
+                messagebox.showinfo("Note", "Add a title and some text.", parent=window)
+                return
+            path = self.folder / ("note-" + uuid4().hex[:12] + ".md")
+            path.write_text("# " + title.get().strip() + "\n" + text, encoding="utf-8")
+            window.destroy()
+            self.query.set("")
+            self.filter = "All"
+            self.reload()
+
+        self.button(window, "Save and index", save)
+
+    def import_files(self):
+        paths = filedialog.askopenfilenames(filetypes=[("Markdown and text", "*.md *.txt")])
+        skipped = []
+        for name in paths:
+            path = Path(name)
+            if path.suffix.lower() not in (".md", ".txt"):
+                skipped.append(path.name)
+                continue
+            try:
+                text = path.read_text(encoding="utf-8-sig")
+                with (self.folder / path.name).open("x", encoding="utf-8") as target:
+                    target.write(text)
+            except (OSError, UnicodeError):
+                skipped.append(path.name)
+        self.filter = "All"
+        self.query.set("")
+        self.reload()
+        if skipped:
+            messagebox.showwarning("Already present or unreadable", "\n".join(skipped))
+
+    def watch(self):
+        try:
+            if self.snapshot != fingerprint(self.folder):
+                self.reload()
+        except OSError:
+            self.status.configure(text="Library unavailable")
+        finally:
+            self.root.after(3000, self.watch)
+
+    def ask(self):
+        question = self.query.get().strip()
+        rows = self.index.search(question, 5, evidence=True)
+        if not rows:
+            self.status.configure(text="Enter a question with matching terms first.")
+            return
+        window = tk.Toplevel(self.root)
+        window.title("Review local passages")
+        window.configure(bg=BG, padx=14, pady=12)
+        box = scrolledtext.ScrolledText(window, bg=PANEL, fg=TEXT, wrap="word",
+                                        font=("Segoe UI", 11), padx=14, pady=10, width=64)
+        box.pack(expand=True, fill="both")
+        box.insert("end", question + "\n\n")
+        for i, row in enumerate(rows, 1):
+            box.insert("end", f'[{i}] {row["heading"]} / {row["source"]}\n{row["content"]}\n\n')
+        box.configure(state="disabled")
+
+        def send():
+            run.configure(state="disabled", text="Waiting for local model...")
+            output = []
+
+            def worker():
+                try:
+                    output.append(local_answer(question, rows))
+                except Exception:
+                    output.append("Local model unavailable. Check your server or read the matches below.")
+
+            def poll():
+                if not output:
+                    window.after(100, poll)
+                    return
+                box.configure(state="normal")
+                box.insert("1.0", output[0] + "\n\n")
+                box.configure(state="disabled")
+                box.yview_moveto(0)
+                run.destroy()
+
+            threading.Thread(target=worker, daemon=True).start()
+            poll()
+
+        run = self.button(window, "Send to my model on 127.0.0.1:8080", send)
 
     def row(self):
         frame = tk.Frame(self.root, bg=BG)
@@ -92,8 +199,13 @@ class DeskIndex:
         self.box.tag_configure("title", font=("Segoe UI", self.size+2, "bold"), spacing1=12)
 
     def reload(self):
-        self.records = load_notes(self.folder)
-        self.render()
+        try:
+            snapshot = fingerprint(self.folder)
+            self.records = load_notes(self.folder)
+            self.snapshot = snapshot
+            self.render()
+        except (UnicodeError, OSError, sqlite3.Error):
+            self.status.configure(text="Refresh failed. Check files and UTF-8 encoding.")
 
     def delay(self, *_):
         if self.timer:
@@ -127,7 +239,7 @@ class DeskIndex:
 
     def render(self):
         query = self.query.get().strip()
-        rows = search_notes(self.records, query, self.folder, max(1, len(self.records)))
+        rows = self.index.search(query, max(1, len(self.records)))
         with closing(sqlite3.connect(self.folder.parent / "library.sqlite")) as db, db:
             saved = {(s, h): (seen or 0, star) for s, h, seen, star in db.execute("SELECT * FROM saved")}
         for name, tab in self.tabs.items():
