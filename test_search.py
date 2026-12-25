@@ -197,6 +197,40 @@ class IndexTests(unittest.TestCase):
         rows[-1]["content"] = "Basil"
         self.assertEqual(restored.rank("Mint leaves", rows), rows)
 
+    def test_related_queries(self):
+        from search import Relevance
+        model = Relevance(self.folder)
+        rows = [dict(source="Guide", heading=str(i), content=f"Entry {i}") for i in range(6)]
+        model.reward("bike tire repair", rows[-1], 8)
+        self.assertEqual(model.rank("bike tire repair", rows).index(rows[-1]), 1)
+        for query in ("repair bicycle tire", "How do I repair a bike tire?", "bike tire"):
+            self.assertLess(model.rank(query, rows).index(rows[-1]), 5)
+            self.assertGreater(model.rank(query, rows).index(rows[-1]), 1)
+        for query in ("bike trip", "bike tire repair 8", "do not repair bike tire"):
+            self.assertEqual(model.rank(query, rows), rows)
+
+    def test_echo_prefers_learned_sections(self):
+        from search import Relevance
+        model = Relevance(self.folder)
+        index = Index(self.folder.parent / "evidence.sqlite")
+        rows = [dict(source=f"Plot {i}", heading="Mint garden",
+                     content=f"Mint garden bed {i} " + "flower " * 220) for i in range(8)]
+        index.sync(rows)
+        def lookup(q):
+            return index.search(q, 20, evidence=True, pool=True)
+        question = "How do I find garden mint?"
+        candidates = lookup(question)
+        target = candidates[6]
+        full = next(row for row in rows if row["source"] == target["source"])
+        self.assertNotEqual(full["content"], target["content"])
+        self.assertNotIn(target, model.evidence(question, lookup))
+        model.reward("mint garden", full, 12)
+        for offline in (True, False):
+            selected = model.evidence(question, lookup, offline=offline)
+            self.assertIn(target, selected)
+            self.assertEqual(len(selected), 5)
+        self.assertFalse(model.evidence("volcano", lookup))
+
     def test_result_gestures(self):
         import tkinter as tk
         from deskindex import DeskIndex
@@ -212,7 +246,7 @@ class IndexTests(unittest.TestCase):
         app.submit()
         root.update()
         cards = app.cards.cards
-        self.assertEqual([c["open"] for c in cards], [True]*4 + [False]*2)
+        self.assertEqual([c["open"] for c in cards], [True]*2 + [False]*4)
         self.assertFalse(any(c["credit"] for c in cards))
         card = cards[4]
         box = app.box

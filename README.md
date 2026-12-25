@@ -12,7 +12,7 @@ matching excerpts to an online model.
 
 ## Personalized results
 
-The first four results open automatically. Click a title or preview to expand
+The first two results open automatically. Click a title or preview to expand
 or collapse it. The preview shows a short excerpt.
 
 For each search, the app remembers clicks on result text (1 point), manual
@@ -21,8 +21,14 @@ strongest action per result per display counts. Automatic highlighting and
 opening earn nothing. Repeating the same search ignores case and extra spaces.
 A result can move up at most seven places among matches. Stars still save favorites.
 
-Each library keeps totals in `relevance.sqlite`, keyed by hashes of the query
-and result. It stores no clipboard contents or event history. Hashes are not
+Related searches get up to half the boost of an exact repeat. For example,
+feedback on `bike tire repair` can help with `repair bicycle tire`. The app
+compares important words, ignoring order and common filler words. Different
+numbers or negations block transfer. Both Echo modes apply these preferences
+when choosing matching passages. Open answers stay unchanged.
+
+Each library keeps totals in `relevance.sqlite`, keyed by hashes of the query,
+its key terms and the result. It stores no clipboard contents or event history. Hashes are not
 encryption. Close the app and remove that database to reset learned rankings.
 Editing a result's text gives it a fresh score.
 

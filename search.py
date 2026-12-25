@@ -135,7 +135,7 @@ class Index:
                 db.executemany("INSERT INTO spellings VALUES(?)", ((w,) for w in vocabulary))
             return added, len(previous)
 
-    def search(self, query, limit=30, *, evidence=False, source=None):
+    def search(self, query, limit=30, *, evidence=False, source=None, pool=False):
         terms = list(dict.fromkeys(words(query)))[:16]
         keys = [t for t in terms if t not in STOPWORDS] or terms
         phrases = [" ".join(words(s)) for s in re.findall(r'"([^"]+)"', query) if words(s)]
@@ -201,10 +201,16 @@ class Index:
             results = []
             counts = {}
             seen = set()
+            identities = {}
             for rank, row in sorted(candidates.values(), key=lambda pair: pair[0]):
                 name = row["source"]
                 text = row["passage"]
-                if evidence:
+                if evidence and pool:
+                    doc = row["doc"]
+                    if doc not in identities:
+                        full = db.execute("SELECT source,heading,content FROM docs WHERE id=?", (doc,)).fetchone()
+                        identities[doc] = Relevance.identity(full)
+                elif evidence:
                     if text in seen or counts.get(name,0) >= (limit if source else 3):
                         continue
                     seen.add(text)
@@ -213,6 +219,8 @@ class Index:
                     text = db.execute("SELECT content FROM docs WHERE id=?", (row["doc"],)).fetchone()[0]
                 results.append(dict(source=name, heading=row["heading"], keywords=row["keywords"],
                                     content=text, snippet=row["passage"], rank=rank))
+                if pool and evidence:
+                    results[-1]["result_id"] = identities[doc]
                 if len(results)>=limit:
                     break
             return results
@@ -514,6 +522,8 @@ class Relevance:
     def __init__(self, folder):
         self.path = folder / "relevance.sqlite"
         with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS terms_by_query(
+                term TEXT, phrase TEXT, total INTEGER, context TEXT, PRIMARY KEY(term,phrase))""")
             db.execute("""CREATE TABLE IF NOT EXISTS boosts(
                 phrase TEXT, result TEXT, points INTEGER, PRIMARY KEY(phrase,result))""")
 
@@ -526,23 +536,73 @@ class Relevance:
         fields = [row[key] for key in ("source", "heading", "content")]
         return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
+    @classmethod
+    def features(cls, query):
+        tokens = words(re.sub(r"n['\u2019]t\b", " not", query.casefold()))
+        # Keep numeric qualifiers and negations separate even when most words agree.
+        guards = {"not", "no", "without", "never", "cannot"}
+        context = sorted(t for t in tokens if t in guards or any(c.isdigit() for c in t))
+        aliases = {"bike": "bicycle"}
+        terms = {cls.phrase(aliases.get(t, t)) for t in tokens if t not in STOPWORDS}
+        terms -= {cls.phrase(t) for t in ("lookup", "locate", "search", "show", "where")}
+        if len(terms) > 32:
+            terms = set()
+        return terms, cls.phrase(" ".join(context))
+
     def reward(self, query, row, points):
         if not query.strip() or points <= 0:
             return
+        terms, context = self.features(query)
+        phrase = self.phrase(query)
         with closing(sqlite3.connect(self.path, timeout=0.2)) as db, db:
+            db.executemany("INSERT OR IGNORE INTO terms_by_query VALUES(?,?,?,?)",
+                           ((term, phrase, len(terms), context) for term in terms))
             db.execute("""INSERT INTO boosts VALUES(?,?,?)
                 ON CONFLICT(phrase,result) DO UPDATE SET points=min(12, points+excluded.points)""",
-                       (self.phrase(query), self.identity(row), min(points, 12)))
+                       (phrase, self.identity(row), min(points, 12)))
 
     def rank(self, query, rows):
         if not query.strip():
             return rows
         with closing(sqlite3.connect(self.path)) as db:
             scores = dict(db.execute("SELECT result,points FROM boosts WHERE phrase=?", (self.phrase(query),)))
+            terms, context = self.features(query)
+            if terms:
+                slots = ",".join("?" for _ in terms)
+                related = db.execute(f"""
+                    SELECT phrase,total,count(*) FROM terms_by_query
+                    WHERE term IN ({slots}) AND context=? AND phrase!=?
+                    GROUP BY phrase,total
+                    HAVING (count(*)>=2 OR (total=1 AND ?=1))
+                    AND 2.0*count(*)/(total+?)>=0.8
+                    ORDER BY count(*) DESC, total, phrase LIMIT 32
+                """, (*terms, context, self.phrase(query), len(terms), len(terms)))
+                for phrase, total, shared in related:
+                    weight = shared / (total + len(terms))
+                    for result, points in db.execute("SELECT result,points FROM boosts WHERE phrase=?", (phrase,)):
+                        scores[result] = max(scores.get(result, 0), points * weight)
         if not scores:
             return rows
 
         def position(pair):
             index, row = pair
-            return index - scores.get(self.identity(row), 0) * 0.6
+            identity = row.get("result_id") or self.identity(row)
+            return index - scores.get(identity, 0) * 0.6
         return [row for _, row in sorted(enumerate(rows), key=position)]
+
+    def evidence(self, question, lookup, limit=5, *, offline=False, scoped=False):
+        """Rank matching passages before trimming the context sent to either model."""
+        pool = lookup(question) if offline else gather_evidence(question, lookup, 40)
+        selected = []
+        seen = set()
+        counts = {}
+        for row in self.rank(question, pool):
+            source = row["source"]
+            if row["content"] in seen or (not scoped and counts.get(source, 0) >= 3):
+                continue
+            selected.append(row)
+            seen.add(row["content"])
+            counts[source] = counts.get(source, 0) + 1
+            if len(selected) == limit:
+                break
+        return selected

@@ -13,9 +13,9 @@ import subprocess
 import sys
 
 if __package__:
-    from .search import Documents, Index, Relevance, fingerprint, gather_evidence, group_topics, import_file, library_root, local_answer, online_answer
+    from .search import Documents, Index, Relevance, fingerprint, group_topics, import_file, library_root, local_answer, online_answer
 else:
-    from search import Documents, Index, Relevance, fingerprint, gather_evidence, group_topics, import_file, library_root, local_answer, online_answer
+    from search import Documents, Index, Relevance, fingerprint, group_topics, import_file, library_root, local_answer, online_answer
 
 
 def choose_files(parent, folder):
@@ -204,7 +204,7 @@ class ResultCards:
         self.box.tag_add(f"body{i}", body, end)
         self.box.tag_raise(f"body{i}")
         self.cards.append(dict(row=row, start=start, body=body, end=end, credit=0))
-        self.expand(i, i < 4)
+        self.expand(i, i < 2)
 
     def expand(self, i, opened):
         self.cards[i]["open"] = opened
@@ -499,8 +499,8 @@ class DeskIndex:
         if not page.get("asked"):
             page["asked"] = True
             def lookup(text):
-                return self.index.search(text, 5, evidence=True)
-            rows = lookup(question) if offline else gather_evidence(question, lookup, 5)
+                return self.index.search(text, 20, evidence=True, pool=True)
+            rows = self.learning.evidence(question, lookup, offline=offline)
             answer_in_tab(page["box"], question, rows,
                           local_answer if offline else online_answer, offline)
 
