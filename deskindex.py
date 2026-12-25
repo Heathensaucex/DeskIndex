@@ -272,6 +272,9 @@ class SearchTabs:
         self.strip.pack(fill="x", expand=True)
 
     def open(self, key):
+        if key is None:
+            self.pages.get(None, {}).pop("topic", None)
+            self.pages.get(None, {}).pop("scope", None)
         if key not in self.pages:
             self.pages[key] = {}
         self.active = key
@@ -291,6 +294,21 @@ class SearchTabs:
         page = self.pages[key]
         self.activate(key, page)
         return page
+
+    def question(self, mode, text, scope=None):
+        previous = self.pages.get(self.active, {})
+        context = previous.get("topic") if mode == "Echo Core" else None
+        if scope is not None and scope != previous.get("scope"):
+            context = None
+        resolved = EchoCore.follow_up(text, context)
+        if resolved != text:
+            scope = previous.get("scope")
+        key = (mode, scope, resolved) if scope else (mode, resolved)
+        page = self.open(key)
+        if mode == "Echo Core":
+            page["scope"] = scope
+            page["topic"] = context if resolved != text else text[:300]
+        return page, resolved, scope
 
     def close(self):
         key = self.active
@@ -425,6 +443,7 @@ class DeskIndex:
         self.cards = ResultCards(self.box, self.learning)
         self.zoom(0)
         self.index = Index(folder.parent / "passages.sqlite")
+        self.index.learning = self.learning
         self.results.open(None)
         self.snapshot = None
         self.records = []
@@ -508,8 +527,7 @@ class DeskIndex:
             self.status.configure(text="Enter a question first.")
             return
         mode, provider = echo_provider(offline, model, online_answer)
-        key = (mode, question)
-        page = self.results.open(key)
+        page, question, _ = self.results.question(mode, question)
         if not page.get("asked"):
             page["asked"] = True
             def lookup(text):
@@ -543,6 +561,7 @@ class DeskIndex:
             snapshot = fingerprint(self.folder)
             records = self.documents.read(snapshot)
             self.index.sync(records)
+            self.learning.relate(records)
             self.records = records
             self.snapshot = snapshot
             self.render()
@@ -560,7 +579,9 @@ class DeskIndex:
         self.timer = None
         if self.results.active:
             text = self.query.get()
-            self.results.open(None)
+            previous = self.results.pages[self.results.active]
+            draft = self.results.open(None)
+            draft.update(topic=previous.get("topic"), scope=previous.get("scope"))
             self.restoring = True
             self.query.set(text)
             self.restoring = False

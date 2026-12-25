@@ -32,6 +32,15 @@ its key terms and the result. It stores no clipboard contents or event history. 
 encryption. Close the app and remove that database to reset learned rankings.
 Editing a result's text gives it a fresh score.
 
+## How the library learns
+
+Repeated interactions can teach a search alias. If you search for `puncture repair`
+and keep using a result titled `Tire repair`, DeskIndex can learn to include
+`tire` when you search for `puncture`. It looks for one different word on each
+side and at least one shared word. Six points activate an association. These
+links are suggestions and can be wrong. Quoted searches bypass learned aliases.
+The same local relevance database stores the hashed associations.
+
 ## Design goals
 
 I want DeskIndex to run well on modest computers and virtual desktops. My
@@ -160,6 +169,30 @@ does not forward prompts. No mode automatically switches to another.
 Each answer provider accepts a question and a list of ranked passages and
 returns text. The desktop app selects the provider in `echo_provider`, so the
 same library and ranking can be used with different answer engines.
+
+## Follow-up questions in Offline Echo
+
+Try asking about a tool in a note, then ask `How much is it?` while its
+Echo Core tab is active. The resolved question shows the original topic in
+parentheses. **Ctrl+T** starts fresh. This context lasts only for the session.
+Online and local model requests do not automatically inherit that topic.
+
+Echo Core connects words that appear together in headings and keywords.
+It can use a shared topic to find another relevant document and lists related
+terms below the answer. It ranks excerpts by word coverage, proximity and
+question type, then combines complementary passages under their source headings.
+
+For troubleshooting, write conditions explicitly, for example:
+
+    If the light is on, check the bulb.
+    If the light is off, check the switch.
+
+Ask `What if the light is off?` to select the matching instruction. If the
+condition is unclear, Echo Core can show several documented paths. It also
+flags possible differences between matching fields under the same heading,
+such as two different rental limits, and some explicit opposite statements.
+These English rules cannot detect every exception or determine which source
+is authoritative. Read the cited passages before acting.
 
 ## Tests
 

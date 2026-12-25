@@ -91,6 +91,7 @@ class Index:
 
     def __init__(self, path, synonyms=None):
         self.path = path
+        self.learning = None
         self.synonyms = SYNONYMS if synonyms is None else synonyms
         with closing(sqlite3.connect(path)) as db:
             db.executescript("""
@@ -151,6 +152,7 @@ class Index:
                     "SELECT source,heading,keywords,content FROM docs WHERE 1"+where+
                     " ORDER BY source,id LIMIT ?", (*args, limit))]
 
+            learned = self.learning.aliases(keys) if self.learning and not phrases else {}
             candidates = {}
             def collect(table, expression, tier):
                 if not expression:
@@ -165,7 +167,7 @@ class Index:
                     primary = title.split(" / ", 1)[0]
                     overlap = sum(t in body for t in keys)
                     if tier == 4 and len(keys) > 1 and sum(
-                            any(v in title or v in body for v in (t, *self.synonyms.get(t, [])))
+                            any(v in title or v in body for v in (t, *self.synonyms.get(t, []), *learned.get(t, [])))
                             for t in keys) < 2:
                         continue
                     rank = (tier, -sum(t in primary for t in keys),
@@ -181,7 +183,7 @@ class Index:
             else:
                 expanded = []
                 for term in keys:
-                    alternatives = [term, *self.synonyms.get(term, [])]
+                    alternatives = [term, *self.synonyms.get(term, []), *learned.get(term, [])]
                     expanded.append("("+" OR ".join(quoted(t)+"*" for t in alternatives)+")")
                 collect("terms", " AND ".join(quoted(t)+"*" for t in keys), 0)
                 collect("terms", " AND ".join(expanded), 1)
@@ -189,9 +191,9 @@ class Index:
                     corrected = []
                     for term in keys:
                         if len(term) >= 5 and not term.isdigit():
-                            pool = [r[0] for r in db.execute(
+                            spellings = [r[0] for r in db.execute(
                                 "SELECT word FROM spellings WHERE word GLOB ? LIMIT 3000", (term[0]+"*",))]
-                            term = next(iter(difflib.get_close_matches(term, pool, 1, 0.79)), term)
+                            term = next(iter(difflib.get_close_matches(term, spellings, 1, 0.79)), term)
                         corrected.append(quoted(term)+"*")
                     collect("terms", " AND ".join(corrected), 2)
                 collect("partial", " AND ".join(quoted(t) for t in keys if len(t)>=3), 3)
@@ -521,7 +523,12 @@ class Relevance:
 
     def __init__(self, folder):
         self.path = folder / "relevance.sqlite"
+        self.vocabulary = {}
+        self.links = {}
         with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS associations(
+                term TEXT, target TEXT, result TEXT, points INTEGER,
+                PRIMARY KEY(term,target,result))""")
             db.execute("""CREATE TABLE IF NOT EXISTS terms_by_query(
                 term TEXT, phrase TEXT, total INTEGER, context TEXT, PRIMARY KEY(term,phrase))""")
             db.execute("""CREATE TABLE IF NOT EXISTS boosts(
@@ -549,6 +556,45 @@ class Relevance:
             terms = set()
         return terms, cls.phrase(" ".join(context))
 
+    @staticmethod
+    def concepts(text):
+        return {t for t in EchoCore.terms(text) if t.isalpha() and 3 <= len(t) <= 32
+                and t not in {"guide", "notes", "list", "search", "lookup", "section"}}
+
+    def relate(self, records):
+        """Build a bounded graph of words found together in headings and keywords."""
+        from collections import Counter, defaultdict
+        links = defaultdict(Counter)
+        vocabulary = {}
+        for row in records:
+            terms = sorted(self.concepts(row["heading"] + " " + row.get("keywords", "")))[:10]
+            for term in terms:
+                if term not in vocabulary:
+                    vocabulary[term] = self.phrase(term)
+                links[term].update(other for other in terms if other != term)
+        self.vocabulary = {value: key for key, value in vocabulary.items()}
+        self.links = {term: [other for other, _ in counts.most_common(4)]
+                      for term, counts in links.items()}
+
+    def aliases(self, keys):
+        if not self.vocabulary or not keys:
+            return {}
+        hashed = {self.phrase(t): t for t in sorted(keys)[:32]}
+        slots = ",".join("?" for _ in hashed)
+        learned = {}
+        with closing(sqlite3.connect(self.path)) as db:
+            rows = db.execute(f"""SELECT term,target,sum(points) FROM associations
+                WHERE term IN ({slots}) GROUP BY term,target HAVING sum(points)>=6
+                ORDER BY sum(points) DESC,target""", tuple(hashed))
+            for term, target, _ in rows:
+                if target in self.vocabulary:
+                    learned.setdefault(hashed[term], [self.vocabulary[target]])
+        return learned
+
+    def related(self, query):
+        keys = self.concepts(query)
+        return sorted({t for key in keys for t in self.links.get(key, [])} - keys)[:5]
+
     def reward(self, query, row, points):
         if not query.strip() or points <= 0:
             return
@@ -560,6 +606,15 @@ class Relevance:
             db.execute("""INSERT INTO boosts VALUES(?,?,?)
                 ON CONFLICT(phrase,result) DO UPDATE SET points=min(12, points+excluded.points)""",
                        (phrase, self.identity(row), min(points, 12)))
+
+            # Learn only a single changed word in otherwise overlapping phrases.
+            asked = self.concepts(query)
+            title = self.concepts(row["heading"].split(">")[-1])
+            if asked & title and len(asked - title) == len(title - asked) == 1:
+                term, target = next(iter(asked - title)), next(iter(title - asked))
+                db.execute("""INSERT INTO associations VALUES(?,?,?,?)
+                    ON CONFLICT(term,target,result) DO UPDATE SET points=min(12,points+excluded.points)""",
+                           (self.phrase(term), self.phrase(target), self.identity(row), points))
 
     def rank(self, query, rows):
         if not query.strip():
@@ -605,6 +660,31 @@ class Relevance:
             counts[source] = counts.get(source, 0) + 1
             if len(selected) == limit:
                 break
+        if offline and '"' not in question:
+            # A shared concept can connect two documents that use different headings.
+            if selected and not scoped and len(selected) < limit:
+                keys = self.concepts(question)
+                bridges = set(self.related(question))
+                for row in selected[:2]:
+                    common = bridges & self.concepts(row["heading"])
+                    if not common:
+                        continue
+                    bridge = sorted(common)[0]
+                    for other in lookup(bridge):
+                        terms = self.concepts(other["heading"])
+                        if (bridge in terms and keys & self.concepts(other["content"])
+                                and other["source"] != row["source"] and other["content"] not in seen
+                                and counts.get(other["source"], 0) < 3):
+                            selected.append(other)
+                            seen.add(other["content"])
+                            counts[other["source"]] = counts.get(other["source"], 0) + 1
+                            break
+                    if len(selected) == limit:
+                        break
+            learned = {} if scoped else self.aliases(words(question))
+            related = [] if scoped else self.related(question)
+            if learned or related:
+                selected = [dict(row, aliases=learned, related=related) for row in selected]
         return selected
 
 
@@ -653,12 +733,93 @@ class EchoCore:
         if steps:
             yield "\n".join(steps)
 
+    @staticmethod
+    def follow_up(question, previous):
+        """Resolve short references only when a prior offline topic is active."""
+        cue = r"^(?:and |then |what about |how about |what next|what if |how much[?]?$|how long[?]?$)|\b(?:it|its|that|those|them|there)\b"
+        if previous and not question.endswith("(" + previous + ")") and re.search(cue, question.strip(), re.I):
+            return question + " (" + previous + ")"
+        return question
+
+    @staticmethod
+    def conflicts(rows, keys):
+        # Compare only identical field names or explicit opposite statements.
+        facts = {}
+        warnings = []
+        for number, row in enumerate(rows, 1):
+            topic = " ".join(words(row["heading"]))
+            for line in row["content"].splitlines():
+                match = re.fullmatch(r"\s*([^:]{2,60}):\s*(.{1,80})", line)
+                if match:
+                    field, value = match.groups()
+                    value = value.strip().casefold()
+                    if not re.fullmatch(r"(?:yes|no|true|false|enabled|disabled|allowed|prohibited|[$]?\d[\d.,]*[ %a-z]*)", value):
+                        continue
+                else:
+                    match = re.fullmatch(r"(.{2,60}?) (?:is|are) (not )?(allowed|required|enabled|available)[.!]?", line, re.I)
+                    if not match:
+                        continue
+                    field = match[1] + " " + match[3]
+                    value = "no" if match[2] else "yes"
+                if not keys.intersection(words(topic + " " + field)):
+                    continue
+                key = (topic, field.strip().casefold())
+                if key in facts and facts[key][0] != value:
+                    old, ref = facts[key]
+                    warnings.append(f"Possible conflict for {field}: {old} [{ref}] vs {value} [{number}]. "
+                                    "Check which version applies.")
+                facts[key] = value, number
+        return warnings[:2]
+
+    @classmethod
+    def branches(cls, question, rows):
+        """Select a documented condition or show the available paths when ambiguous."""
+        choices = []
+        keys = cls.terms(question)
+        required = {k for k in keys if any(c.isdigit() for c in k)}
+        # Search normally ignores "on", but it changes a device condition.
+        keys.update(set(words(question)) & {"on", "off"})
+        negative = r"\b(no|not|never|without|cannot)\b|n['\u2019]t\b"
+        for number, row in enumerate(rows, 1):
+            lines = row["content"].splitlines()
+            for i, line in enumerate(lines):
+                match = re.match(r"^\s*(?:[-*] |\d+[.)] )?(?:if|when) (.+?)(?:[:,]| then )(.*)", line, re.I)
+                if not match:
+                    continue
+                condition = cls.terms(match[1]) | (set(words(match[1])) & {"on", "off"})
+                scope = condition | cls.terms(row["heading"])
+                if not keys & scope or (required and not required & scope):
+                    continue
+                text = line.strip()
+                if not match[2].strip():
+                    for step in lines[i+1:]:
+                        if not re.match(r"^\s*(?:\d+[.)]|[-*])\s+", step):
+                            break
+                        text += "\n" + step.strip()
+                same = bool(re.search(negative, question, re.I)) == bool(re.search(negative, match[1], re.I))
+                condition -= {"no", "never", "without", "cannot"}
+                score = len(keys & condition) / max(1, len(condition)) if same else 0
+                choices.append((score, f"{text} [{number}]"))
+        if not choices:
+            return []
+        top = max(s for s, _ in choices)
+        if top == 1:
+            return ["Matching condition"] + [text for score, text in choices if score == top][:3]
+        return ["Which condition applies?"] + [text for _, text in choices[:3]]
+
     @classmethod
     def answer(cls, question, rows):
-        intent = cls.intent(question)
+        intent = cls.intent(question.split(" (", 1)[0])
         keys = cls.terms(question)
         if not keys:
             return "Include a topic or a specific item in your question."
+        aliases = rows[0].get("aliases", {}) if rows else {}
+        related = rows[0].get("related", []) if rows else []
+        warnings = cls.conflicts(rows, keys)
+        paths = cls.branches(question, rows) if intent in ("Procedure", "Troubleshooting") or re.search(
+            r"\b(?:if|then|next)\b", question, re.I) else []
+        if paths:
+            return "\n\n".join(["Echo Core | Troubleshooting", *warnings, *paths])
         required = {k for k in keys if any(c.isdigit() for c in k)}
         cue = {
             "Quantity": r"\d",
@@ -673,12 +834,21 @@ class EchoCore:
                 tokens = cls.terms(unit)
                 direct = tokens & keys
                 hits = (tokens | title) & keys
+                inferred = {k for k in keys if set(aliases.get(k, [])) & (tokens | title)} - hits
+                hits.update(inferred)
                 if not hits or (required and not required.intersection(hits)):
                     continue
                 bonus = 3 if cue and re.search(cue, unit, re.I) else 0
                 if intent == "Quantity" and not bonus:
                     continue
-                score = 3 * len(hits) + len(direct) + bonus
+                # Reward close matches and concise sentences, preserving retrieval order on ties.
+                ordered = words(unit)
+                positions = [i for i, word in enumerate(ordered) if word in direct]
+                proximity = 0
+                if len(direct) > 1 and positions:
+                    proximity = 2 * len(direct) / (positions[-1] - positions[0] + 1)
+                score = (3 * len(hits) + len(direct) + bonus + proximity
+                         - len(inferred) - min(1, len(ordered)/100))
                 candidates.append((score, hits, number, unit))
 
         if not candidates:
@@ -699,11 +869,16 @@ class EchoCore:
                           and (c[2] not in sources or c[1] - covered)]
 
         label = "Echo Core | " + intent + f" | Matched {len(covered)}/{len(keys)} search terms"
-        lines = [label]
+        lines = [label, *warnings]
+        if aliases:
+            lines.append("Learned terms: " + ", ".join(f"{k} ~ {v[0]}" for k, v in aliases.items()))
         if len(covered) < len(keys):
             lines.append("Partial match. Check the sources for: " + ", ".join(sorted(keys - covered)))
         for _, _, number, unit in selected:
-            lines.append(f"{unit} [{number}]")
-        if len(sources) > 1:
-            lines.append("Compare the cited passages for differences in scope or exceptions.")
+            if len(sources) > 1:
+                lines.append(f"{rows[number-1]['heading']}\n{unit} [{number}]")
+            else:
+                lines.append(f"{unit} [{number}]")
+        if related:
+            lines.append("Related topics: " + ", ".join(related))
         return "\n\n".join(lines)

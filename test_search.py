@@ -298,6 +298,86 @@ class IndexTests(unittest.TestCase):
         self.assertIn("Partial match", EchoCore.answer("Mint yield?", rows))
         self.assertIn("Quantity", EchoCore.answer("How much is mint?", rows))
 
+    def test_learned_alias_and_links(self):
+        from search import EchoCore, Relevance
+        model = Relevance(self.folder)
+        rows = [dict(source="A", heading="Tire repair", content="Patch the puncture."),
+                dict(source="B", heading="Tire pressure", content="Check before a trip.")]
+        model.relate(rows)
+        index = Index(self.folder / "sample.sqlite")
+        index.learning = model
+        index.sync(rows)
+        model.reward("puncture repair", rows[0], 4)
+        self.assertFalse(model.aliases(["puncture"]))
+        model.reward("puncture repair", rows[0], 2)
+        self.assertEqual(model.aliases(["puncture"]), {"puncture": ["tire"]})
+        self.assertFalse(Relevance(self.folder.parent).aliases(["puncture"]))
+        self.assertIn("pressure", model.related("tire"))
+        self.assertEqual(len(index.search("puncture")), 2)
+        self.assertEqual(len(index.search('"puncture"')), 1)
+        passages = model.evidence("puncture", lambda q: index.search(q, evidence=True, pool=True), offline=True)
+        self.assertIn("puncture ~ tire", EchoCore.answer("puncture", passages))
+        model.relate([])
+        self.assertFalse(model.aliases(["puncture"]))
+
+    def test_conflicting_evidence(self):
+        from search import EchoCore
+        rows = [dict(heading="Tool rental", content=f"Limit: {days} days") for days in (4, 7)]
+        reply = EchoCore.answer("Tool rental limit?", rows)
+        self.assertIn("Possible conflict", reply)
+        self.assertIn("4 days [1]", reply)
+        self.assertIn("7 days [2]", reply)
+        rows[1]["heading"] = "Boat rental"
+        self.assertNotIn("Possible conflict", EchoCore.answer("rental limit", rows))
+        rules = [dict(heading="Pool", content=f"Swimming is {word}allowed.") for word in ("", "not ")]
+        self.assertIn("Possible conflict", EchoCore.answer("Swimming allowed?", rules))
+
+    def test_conditional_paths(self):
+        from search import EchoCore
+        instructions = ["If light is on, check paper.", "If light is not on:",
+                        "1. Check power.", "2. Restart."]
+        rows = [dict(heading="Printer", content="\n".join(instructions))]
+        reply = EchoCore.answer("What if the light is not on?", rows)
+        self.assertNotIn("check paper", reply)
+        self.assertIn("2. Restart.", reply)
+        self.assertIn("Which condition", EchoCore.answer("How do I fix the printer?", rows))
+
+    def test_followup_scope(self):
+        from search import EchoCore
+        self.assertIn("pump", EchoCore.follow_up("Where is it?", "pump"))
+        self.assertEqual(EchoCore.follow_up("Where is it?", None), "Where is it?")
+        self.assertEqual(EchoCore.follow_up("How much is mint?", "pump"), "How much is mint?")
+
+    def test_spelling_keeps_evidence_identity(self):
+        index = Index(self.folder.parent / "passages.sqlite")
+        rows = index.search("lemonadex", evidence=True, pool=True)
+        self.assertTrue(rows[0]["result_id"])
+
+    def test_links_and_scope(self):
+        from search import Relevance
+        model = Relevance(self.folder)
+        first = dict(source="A", heading="Irrigation pump", content="Install the filter.")
+        second = dict(source="B", heading="Pump maintenance", content="Check irrigation weekly.")
+        model.relate([first, second])
+        def lookup(query):
+            return [second] if query == "pump" else [first]
+        rows = model.evidence("irrigation", lookup, offline=True)
+        self.assertEqual([r["source"] for r in rows], ["A", "B"])
+        self.assertEqual(model.evidence("irrigation", lookup, scoped=True, offline=True), [first])
+        self.assertEqual(model.evidence("irrigation", lookup), [first])
+
+    def test_sentence_proximity(self):
+        from search import EchoCore
+        rows = [dict(heading="Plants", content="Mint grows near the side of the garden. Mint garden care.")]
+        self.assertIn("Mint garden care. [1]", EchoCore.answer("Mint garden", rows))
+
+    def test_switch_states(self):
+        from search import EchoCore
+        rows = [dict(heading="Lamp", content="If switch is on, check bulb.\nIf switch is off, press switch.")]
+        result = EchoCore.answer("What if the switch is off?", rows)
+        self.assertIn("press switch", result)
+        self.assertNotIn("check bulb", result)
+
     def test_rank(self):
         self.assertEqual(self.titles("mint")[0], "Mint lemonade")
 
