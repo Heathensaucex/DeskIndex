@@ -168,6 +168,28 @@ class IndexTests(unittest.TestCase):
         self.assertIn("Best estimate", echo_prompt(question, rows))
         self.assertEqual(gather_evidence(question, lambda q: []), [])
 
+    def test_subquestion_coverage_survives_ranking(self):
+        from search import Relevance, question_parts
+        index = Index(self.folder.parent / "coverage.sqlite")
+        rows = [dict(source=f"Mint {n}", heading="Mint care",
+                     content=f"Mint needs water in pot {n}.") for n in range(8)]
+        rows.append(dict(source="Basil", heading="Basil care", content="Basil needs sunlight."))
+        index.sync(rows)
+        model = Relevance(self.folder)
+        question = "Compare mint and basil"
+        self.assertEqual(question_parts(question), ["mint", "basil"])
+        lookup = lambda q: index.search(q, 20, evidence=True, pool=True)
+        hits = model.evidence(question, lookup, limit=2)
+        self.assertEqual({row["heading"] for row in hits}, {"Mint care", "Basil care"})
+
+    def test_question_boundaries(self):
+        from search import question_parts
+        self.assertEqual(question_parts("Where is mint? How much basil?"),
+                         ["Where is mint", "How much basil"])
+        self.assertEqual(question_parts("How do I grow mint and basil?"),
+                         ["How do I grow mint and basil"])
+        self.assertEqual(question_parts('"mint and basil"'), ['"mint and basil"'])
+
     def test_compilation_review_window(self):
         import tkinter as tk
         from deskindex import DeskIndex, compile_files

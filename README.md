@@ -224,3 +224,12 @@ library. Different batches may overlap. Ordinary file import stays offline.
 An empty file named `.private` in the library root (beside the notes folder)
 adds a confirmation before sending questions and passages through Ask Echo.
 This reminder does not encrypt files or provide access control.
+
+## Multi-part questions
+
+Explicit comparisons and separate questions search each part alongside the
+whole question. Echo reserves room for distinct matching parts before filling
+the remaining passage budget. For example, `Compare mint and basil` searches
+both plants. Quoted phrases remain exact searches, and ordinary phrases such
+as `grow mint and basil` stay together. Search coverage depends on the indexed
+wording, so check the cited passages for missing details.

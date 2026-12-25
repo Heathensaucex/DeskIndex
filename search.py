@@ -477,8 +477,19 @@ def import_file(path, folder):
 
 
 def question_parts(question):
-    parts = re.split(r"[?;\n]+|\b(?:and|but|versus|vs|whereas|then|or)\b", question, flags=re.I)
-    return [p.strip() for p in parts if any(w not in STOPWORDS for w in words(p))][:4]
+    """Split explicit comparisons and separate questions into bounded searches."""
+    # Quoted searches retain their exact phrase semantics.
+    if '"' in question:
+        return [question.strip()] if question.strip() else []
+    comparison = re.match(r"^\s*(?:compare|difference between|what is the difference between)\s+(.+)",
+                          question, re.I)
+    if comparison:
+        parts = re.split(r"\b(?:and|versus|vs\.?|or)\b", comparison[1], flags=re.I)
+    else:
+        parts = re.split(r"[?;\n]+|\b(?:and|but)\s+(?=(?:how|what|when|where|why|which|can|does|is|are)\b)",
+                         question, flags=re.I)
+    return [part.strip(" ,?.") for part in parts
+            if any(word not in STOPWORDS for word in words(part))][:4]
 
 
 def echo_options(question):
@@ -488,12 +499,20 @@ def echo_options(question):
     return ("--model", "gpt-6.1-terra", "-c", f'model_reasoning_effort="{effort}"')
 
 
-def gather_evidence(question, lookup, limit=6):
-    """Interleave full-query and subquestion hits within a single context budget."""
+def gather_evidence(question, lookup, limit=6, *, coverage=None):
+    """Interleave searches and optionally record which subquestions found each passage."""
     from itertools import zip_longest
+
+    if limit <= 0:
+        return []
     parts = question_parts(question)
-    queries = [question] + (parts if len(parts) > 1 else [])
-    batches = [lookup(query) for query in dict.fromkeys(queries)]
+    queries = list(dict.fromkeys([question] + (parts if len(parts) > 1 else [])))
+    batches = [lookup(query) for query in queries]
+    if coverage is not None and len(parts) > 1:
+        for part in parts:
+            batch = batches[queries.index(part)] if part in queries else []
+            for row in batch:
+                coverage.setdefault(row["content"], set()).add(part)
     found = []
     seen = set()
     for batch in zip_longest(*batches):
@@ -512,7 +531,8 @@ def echo_prompt(question, rows):
     rules = (
         "You are Echo. Give a direct answer to every part of the question in plain text. "
         "Use relevant library evidence first. Compare conditions, exceptions and conflicting "
-        "accounts across sources. Cite only directly supported claims inline with [1], [2], etc. "
+        "accounts across sources. Address each part separately and identify parts lacking evidence. "
+        "Cite only directly supported claims inline with [1], [2], etc. "
         "If evidence is incomplete, use general knowledge and conditional reasoning. "
         "Label inferences 'Best estimate' and explain the key assumption and how to verify it. "
         "If several causes fit, prioritize the most plausible and suggest a check to distinguish them. "
@@ -745,19 +765,39 @@ class Relevance:
 
     def evidence(self, question, lookup, limit=5, *, offline=False, scoped=False):
         """Rank matching passages before trimming the context sent to either model."""
-        pool = gather_evidence(question, lookup, 40)
+        if limit <= 0:
+            return []
+        coverage = {}
+        pool = gather_evidence(question, lookup, 40, coverage=coverage)
+        ranked = self.rank(question, pool)
         selected = []
         seen = set()
         counts = {}
-        for row in self.rank(question, pool):
+
+        def add(row):
             source = row["source"]
             if row["content"] in seen or (not scoped and counts.get(source, 0) >= 3):
-                continue
+                return False
             selected.append(row)
             seen.add(row["content"])
             counts[source] = counts.get(source, 0) + 1
-            if len(selected) == limit:
+            return True
+
+        # Reserve space for distinct parts before filling with the highest-ranked hits.
+        uncovered = set().union(*coverage.values()) if coverage else set()
+        while uncovered and len(selected) < limit:
+            eligible = [row for row in ranked if row["content"] not in seen
+                        and (scoped or counts.get(row["source"], 0) < 3)
+                        and coverage.get(row["content"], set()) & uncovered]
+            if not eligible:
                 break
+            best = max(eligible, key=lambda row: len(coverage[row["content"]] & uncovered))
+            add(best)
+            uncovered -= coverage[best["content"]]
+        for row in ranked:
+            if len(selected) >= limit:
+                break
+            add(row)
         if offline and '"' not in question:
             # A shared concept can connect two documents that use different headings.
             if selected and not scoped and len(selected) < limit:
