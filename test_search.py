@@ -127,6 +127,8 @@ class IndexTests(unittest.TestCase):
             self.assertIn("Mint", options["input"].decode())
             self.assertNotIn("Mint", " ".join(args))
             self.assertIn("--ephemeral", args)
+            self.assertEqual(args[args.index("--model")+1], "gpt-6.1-terra")
+            self.assertIn('model_reasoning_effort="low"', args)
             Path(args[args.index("-o")+1]).write_text("Mint [1]", encoding="utf-8")
         with patch("shutil.which", return_value="codex"), patch("subprocess.run", side_effect=simulate) as run:
             self.assertIn("No supporting", online_answer("Mint?", []))

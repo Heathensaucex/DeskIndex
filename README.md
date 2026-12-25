@@ -85,7 +85,8 @@ collection grows. Browsing never rewrites the original files.
 **Ask Echo** or **Ctrl+Enter** opens an online preview. Choosing **Send to online Echo**
 shares the question, source labels and displayed excerpts with OpenAI through
 the signed-in Codex CLI. Install Codex on the command path and sign in with
-ChatGPT to use this option. Search and preview stay local. Neither mode
+ChatGPT to use this option. Online Echo requests GPT-6.1 Terra with low
+reasoning effort and has no automatic model fallback. Search and preview stay local. Neither mode
 automatically switches to the other.
 
 Enter a question and select **Offline Echo** to preview numbered passages. Search and preview need no model. Only the separate send button submits the question, source names, headings and excerpts to a server you operate on 127.0.0.1 port 8080. It must implement POST /v1/chat/completions, accept the model alias `local` and run without authentication. No model is bundled. Use a trusted local server that does not forward prompts.

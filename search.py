@@ -437,6 +437,9 @@ def import_file(path, folder):
     return target
 
 
+ECHO_OPTIONS = ("--model", "gpt-6.1-terra", "-c", 'model_reasoning_effort="low"')
+
+
 def online_answer(question, rows):
     """Use the signed-in command line client only after the user reviews the passages."""
     import subprocess
@@ -455,7 +458,7 @@ def online_answer(question, rows):
                + json.dumps({"question": question, "references": references}))
     with tempfile.TemporaryDirectory() as workspace:
         answer = Path(workspace) / "reply.txt"
-        args = [client, "exec", "--ignore-user-config", "--ephemeral", "--skip-git-repo-check",
+        args = [client, "exec", *ECHO_OPTIONS, "--ignore-user-config", "--ephemeral", "--skip-git-repo-check",
                 "--sandbox", "read-only", "-c", 'web_search="disabled"']
         for feature in ("apps", "plugins", "shell_tool"):
             args.extend(["--disable", feature])
