@@ -13,9 +13,9 @@ import subprocess
 import sys
 
 if __package__:
-    from .search import Documents, Index, fingerprint, group_topics, import_file, library_root, local_answer
+    from .search import Documents, Index, fingerprint, group_topics, import_file, library_root, local_answer, online_answer
 else:
-    from search import Documents, Index, fingerprint, group_topics, import_file, library_root, local_answer
+    from search import Documents, Index, fingerprint, group_topics, import_file, library_root, local_answer, online_answer
 
 
 def choose_files(parent, folder):
@@ -208,7 +208,9 @@ class DeskIndex:
         actions = self.row()
         self.button(actions, "+ Note", self.compose)
         self.button(actions, "Import files", self.import_files)
-        self.button(actions, "Ask locally", self.ask, "right")
+        self.button(actions, "Offline Echo", lambda: self.ask(offline=True), "right")
+        self.button(actions, "Ask Echo", self.ask, "right")
+        entry.bind("<Control-Return>", lambda event: self.ask())
         self.status = tk.Label(root, bg=BG, fg=MINT, anchor="w", font=("Segoe UI", 10))
         self.status.pack(fill="x", pady=7)
         self.box = scrolledtext.ScrolledText(root, bg=PANEL, fg=TEXT, wrap="word",
@@ -267,15 +269,19 @@ class DeskIndex:
         finally:
             self.root.after(3000, self.watch)
 
-    def ask(self):
+    def ask(self, *, offline=False):
         question = self.query.get().strip()
         rows = self.index.search(question, 5, evidence=True)
         if not rows:
             self.status.configure(text="Enter a question with matching terms first.")
             return
         window = tk.Toplevel(self.root)
-        window.title("Review local passages")
+        window.title("Offline Echo" if offline else "Ask Echo / Online")
         window.configure(bg=BG, padx=14, pady=12)
+        notice = ("Use a trusted local model that stays offline." if offline else
+                  "Review before sending. Codex will send this question, source labels and excerpts "
+                  "to OpenAI. Only send material you can share.")
+        tk.Label(window, text=notice, bg=BG, fg=MINT, wraplength=480).pack(fill="x")
         box = scrolledtext.ScrolledText(window, bg=PANEL, fg=TEXT, wrap="word",
                                         font=("Segoe UI", 11), padx=14, pady=10, width=64)
         box.pack(expand=True, fill="both")
@@ -285,14 +291,15 @@ class DeskIndex:
         box.configure(state="disabled")
 
         def send():
-            run.configure(state="disabled", text="Waiting for local model...")
+            run.configure(state="disabled", text="Asking Echo...")
             output = []
 
             def worker():
                 try:
-                    output.append(local_answer(question, rows))
+                    output.append(local_answer(question, rows) if offline else online_answer(question, rows))
                 except Exception:
-                    output.append("Local model unavailable. Check your server or read the matches below.")
+                    output.append("Local model unavailable. Check your server." if offline else
+                                  "Online Echo unavailable. Check Codex sign-in or use Offline Echo.")
 
             def poll():
                 if not output:
@@ -307,7 +314,7 @@ class DeskIndex:
             threading.Thread(target=worker, daemon=True).start()
             poll()
 
-        run = self.button(window, "Send to my model on 127.0.0.1:8080", send)
+        run = self.button(window, "Run Offline Echo" if offline else "Send to online Echo", send, "bottom")
 
     def row(self):
         frame = tk.Frame(self.root, bg=BG)

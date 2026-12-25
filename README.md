@@ -80,11 +80,17 @@ the suggested labels. To set a specific label, put a line such as
 `Category: Garden planning` in the section body. Suggestions may change as the
 collection grows. Browsing never rewrites the original files.
 
-## Optional local answers
+## Optional Echo answers
 
-Enter a question and select **Ask locally** to preview numbered passages. Search and preview need no model. Only the separate send button submits the question, source names, headings and excerpts to a server you operate on 127.0.0.1 port 8080. It must implement POST /v1/chat/completions, accept the model alias `local` and run without authentication. No model is bundled. Use a trusted local server that does not forward prompts.
+**Ask Echo** or **Ctrl+Enter** opens an online preview. Choosing **Send to online Echo**
+shares the question, source labels and displayed excerpts with OpenAI through
+the signed-in Codex CLI. Install Codex on the command path and sign in with
+ChatGPT to use this option. Search and preview stay local. Neither mode
+automatically switches to the other.
 
-The app requests bracketed citations and flags missing or out-of-range references. Check the passages for accuracy. A valid number alone cannot establish support.
+Enter a question and select **Offline Echo** to preview numbered passages. Search and preview need no model. Only the separate send button submits the question, source names, headings and excerpts to a server you operate on 127.0.0.1 port 8080. It must implement POST /v1/chat/completions, accept the model alias `local` and run without authentication. No model is bundled. Use a trusted local server that does not forward prompts.
+
+The local mode requests bracketed citations and flags missing or out-of-range references. Check the passages for accuracy. A valid number alone cannot establish support.
 
 ## Tests
 

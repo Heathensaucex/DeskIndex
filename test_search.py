@@ -121,6 +121,19 @@ class IndexTests(unittest.TestCase):
         self.assertIn("Count: =2+3", rows[0]["content"])
         self.assertIn("Flowers / Row 3", rows[1]["heading"])
 
+    def test_online_request(self):
+        from search import online_answer
+        def simulate(args, **options):
+            self.assertIn("Mint", options["input"].decode())
+            self.assertNotIn("Mint", " ".join(args))
+            self.assertIn("--ephemeral", args)
+            Path(args[args.index("-o")+1]).write_text("Mint [1]", encoding="utf-8")
+        with patch("shutil.which", return_value="codex"), patch("subprocess.run", side_effect=simulate) as run:
+            self.assertIn("No supporting", online_answer("Mint?", []))
+            run.assert_not_called()
+            self.assertEqual(online_answer("Mint?", self.records), "Mint [1]")
+            run.assert_called_once()
+
     def test_rank(self):
         self.assertEqual(self.titles("mint")[0], "Mint lemonade")
 
