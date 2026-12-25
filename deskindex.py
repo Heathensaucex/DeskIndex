@@ -1,6 +1,7 @@
 """DeskIndex desktop search for independent local libraries."""
 from contextlib import closing
 import re
+import json
 import threading
 from uuid import uuid4
 import sqlite3
@@ -18,6 +19,89 @@ if __package__:
 else:
     import search
     from search import Documents, EchoCore, Index, Relevance, fingerprint, group_topics, import_file, library_root, local_answer, online_answer
+
+
+class NeuralController:
+    """Manage opt-in local embeddings without blocking the desktop during indexing."""
+
+    def __init__(self, root, indexes, config, status):
+        self.root, self.indexes, self.config, self.status = root, indexes, config, status
+        self.job = 0
+
+    def configure(self):
+        import importlib.util
+        current = search.neural_config(self.config)
+        if current:
+            choice = messagebox.askyesnocancel(
+                "Neural search", "Choose a different local model?\nChoose No to disable neural search.",
+                parent=self.root)
+            if choice is None:
+                return
+            if not choice:
+                self.save(None)
+                return
+        if not importlib.util.find_spec("sentence_transformers"):
+            messagebox.showinfo("Optional dependency",
+                "Install sentence-transformers in the Python environment running this app, "
+                "then reopen Neural search. See the README for setup.", parent=self.root)
+            return
+        folder = filedialog.askdirectory(parent=self.root, title="Choose an existing local model folder")
+        if not folder:
+            return
+        try:
+            search.model_signature(Path(folder))
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Neural search", str(error), parent=self.root)
+            return
+        if messagebox.askyesno("Neural search",
+                "Index this library with the selected local model? Embeddings will be stored "
+                "in its local SQLite files. No files will be sent to a service.", parent=self.root):
+            self.save(Path(folder))
+
+    def save(self, folder):
+        temporary = self.config.with_suffix(".tmp")
+        temporary.write_text(json.dumps({"model": str(folder) if folder else None}), encoding="utf-8")
+        temporary.replace(self.config)
+        self.job += 1
+        for index in self.indexes:
+            index.neural.invalidate()
+        if folder:
+            self.start()
+        else:
+            for index in self.indexes:
+                with closing(sqlite3.connect(index.path)) as db, db:
+                    db.execute("DELETE FROM neural_vectors")
+                    db.execute("DELETE FROM neural_meta")
+            self.status("Neural search disabled")
+
+    def start(self):
+        from queue import SimpleQueue
+        self.job += 1
+        job = self.job
+        if not search.neural_config(self.config):
+            return
+        replies = SimpleQueue()
+        self.status("Preparing local neural search...")
+
+        def worker():
+            try:
+                for index in self.indexes:
+                    index.neural.prepare()
+                replies.put(None)
+            except Exception as error:
+                replies.put(str(error))
+
+        def poll():
+            if job != self.job:
+                return
+            if replies.empty():
+                self.root.after(150, poll)
+                return
+            error = replies.get()
+            self.status("Neural search unavailable: " + error if error else "Local neural search ready")
+
+        threading.Thread(target=worker, daemon=True).start()
+        poll()
 
 
 def choose_files(parent, folder):
@@ -509,6 +593,7 @@ class DeskIndex:
         actions = self.row()
         self.button(actions, "+ Note", self.compose)
         self.button(actions, "Import files", self.import_files)
+        self.button(actions, "Neural search", lambda: self.neural.configure())
         self.button(actions, "Compile with ChatGPT", lambda: compile_files(root, self.folder, self.reload))
         self.button(actions, "Local model", lambda: self.ask(offline=True, model=True), "right")
         self.button(actions, "Offline Echo", lambda: self.ask(offline=True), "right")
@@ -534,6 +619,8 @@ class DeskIndex:
         self.zoom(0)
         self.index = Index(folder.parent / "passages.sqlite")
         self.index.learning = self.learning
+        self.neural = NeuralController(root, [self.index], folder.parent / "neural.json",
+                                      lambda text: self.status.configure(text=text))
         self.results.open(None)
         self.snapshot = None
         self.records = []
@@ -608,7 +695,7 @@ class DeskIndex:
         else:
             self.box.pack(fill="both", expand=True)
             if hasattr(self, "records"):
-                self.render()
+                self.render(neural=not getattr(self, "typing", False))
 
     def submit(self):
         question = self.query.get().strip()
@@ -660,6 +747,7 @@ class DeskIndex:
             self.records = records
             self.snapshot = snapshot
             self.render()
+            self.neural.start()
         except (ValueError, OSError, sqlite3.Error):
             self.status.configure(text="Refresh failed. Check files and UTF-8 encoding.")
 
@@ -672,17 +760,21 @@ class DeskIndex:
 
     def live_search(self):
         self.timer = None
-        if self.results.active:
-            text = self.query.get()
-            previous = self.results.pages[self.results.active]
-            draft = self.results.open(None)
-            draft.update(topic=previous.get("topic"), scope=previous.get("scope"))
-            self.restoring = True
-            self.query.set(text)
-            self.restoring = False
-            self.entry.selection_clear()
-            self.entry.icursor("end")
-        self.render()
+        self.typing = True
+        try:
+            if self.results.active:
+                text = self.query.get()
+                previous = self.results.pages[self.results.active]
+                draft = self.results.open(None)
+                draft.update(topic=previous.get("topic"), scope=previous.get("scope"))
+                self.restoring = True
+                self.query.set(text)
+                self.restoring = False
+                self.entry.selection_clear()
+                self.entry.icursor("end")
+            self.render(neural=False)
+        finally:
+            self.typing = False
 
     def switch(self, name):
         self.filter = name
@@ -709,11 +801,11 @@ class DeskIndex:
     def read(self, event):
         self.save(self.key_at(event), False)
 
-    def render(self):
+    def render(self, *, neural=True):
         if self.results.active and self.results.active[0] != "Search":
             return
         query = self.query.get().strip()
-        rows = self.learning.rank(query, self.index.search(query, max(1, len(self.records))))
+        rows = self.learning.rank(query, self.index.search(query, max(1, len(self.records)), neural=neural))
         with closing(sqlite3.connect(self.folder.parent / "library.sqlite")) as db, db:
             saved = {(s, h): (seen or 0, star) for s, h, seen, star in db.execute("SELECT * FROM saved")}
         for name, tab in self.tabs.items():
@@ -737,7 +829,8 @@ class DeskIndex:
             start = int(box.index("end-1c").split(".")[0])
             box.insert("end", "★  " if star else "☆  ", "star")
             bounds = self.cards.heading(row, key[1], "title", "meta")
-            label = " / Related wording" if row.get("match_type") == "semantic" else ""
+            label = (" / Neural match" if row.get("match_type") == "neural" else
+                     " / Related wording" if row.get("match_type") == "semantic" else "")
             box.insert("end", key[0]+label+"\n", "meta")
             body = box.index("end-1c")
             box.insert("end", row["content"]+"\n\n")

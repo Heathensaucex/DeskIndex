@@ -252,3 +252,37 @@ On the first refresh after an upgrade, the semantic tables are built from the
 existing index. When sections change, the local semantic model is rebuilt
 inside the same transaction. Large libraries can take longer to refresh.
 The SQLite index stores words and associations in plaintext.
+
+## Optional local neural search
+
+Neural search adds pretrained sentence embeddings to the existing keyword and
+local relationship searches. It is off by default. Direct keyword matches
+stay first. Results found only by the neural model are labeled **Neural match**.
+Quoted searches remain exact. While typing, the desktop uses the faster
+keyword search. Press Enter to include neural search.
+
+1. Install the optional package in the Python environment used to run DeskIndex.
+
+   ```sh
+   python -m pip install "sentence-transformers>=3"
+   ```
+
+2. Obtain a trusted, compatible sentence-transformer model folder separately.
+   For example, a local copy of `all-MiniLM-L6-v2` can be used. Include its
+   model weights, tokenizer and configuration files. DeskIndex does not
+   download models.
+3. Open **Neural search**, select the folder, and confirm indexing. The first
+   build runs in the background. Search remains available during indexing.
+4. Press Enter on a question and look for **Neural match**. Echo also uses the
+   configured neural index when selecting evidence.
+
+The model runs on the CPU. Embeddings and the selected folder are stored locally
+per library. The app loads the vector matrix into memory and scans it for
+similarity, so large collections require more memory and can take longer to
+search. New or changed sections are embedded on refresh. Changing the model
+rebuilds the vectors. Select **Neural search** again and choose No to disable
+it and remove that library's stored vectors. Other libraries remain unchanged.
+
+Model quality varies and similar wording can lead to unrelated passages.
+Review the source before relying on a match. If loading fails, keyword search
+continues to work. Install the package and model only from sources you trust.

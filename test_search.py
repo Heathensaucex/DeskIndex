@@ -168,6 +168,89 @@ class IndexTests(unittest.TestCase):
         self.assertIn("Best estimate", echo_prompt(question, rows))
         self.assertEqual(gather_evidence(question, lambda q: []), [])
 
+    def test_neural_search_opt_in_and_reuse(self):
+        import json
+        folder = self.folder.parent / "model"
+        folder.mkdir()
+        (folder / "config.json").write_text("{}", encoding="utf-8")
+        config = self.folder.parent / "neural.json"
+        index = Index(self.folder.parent / "neural-test.sqlite", synonyms={})
+        rows = [dict(source="Rain notes", heading="Rain", content="Rain falls at night."),
+                dict(source="Stars", heading="Stars", content="Stars shine at night.")]
+        index.sync(rows)
+
+        class Encoder:
+            def __init__(self):
+                self.batches = 0
+            def encode(self, texts):
+                self.batches += 1
+                return [self.query(text) for text in texts]
+            def query(self, text):
+                return [1.0, 0.0] if any(t in text.lower() for t in
+                    ("rain", "precipitation")) else [0.0, 1.0]
+
+        encoder = Encoder()
+        factory = lambda path, signature: encoder
+        self.assertFalse(index.search("precipitation"))
+        index.neural.prepare(factory)
+        self.assertFalse(index.search("precipitation"))
+        config.write_text(json.dumps({"model": str(folder)}), encoding="utf-8")
+        index.neural.prepare(factory)
+        hits = index.search("precipitation", evidence=True)
+        self.assertEqual(hits[0]["source"], "Rain notes")
+        self.assertEqual(hits[0]["match_type"], "neural")
+        self.assertGreater(hits[0]["neural_similarity"], 0.99)
+        self.assertFalse(index.search('"precipitation"'))
+        self.assertFalse(index.search("precipitation", neural=False))
+        self.assertFalse(index.search("precipitation", source="Stars"))
+        batches = encoder.batches
+        index.neural.invalidate()
+        index.neural.prepare(factory)
+        self.assertEqual(encoder.batches, batches)
+        index.sync(rows[:1])
+        index.neural.prepare(factory)
+        self.assertEqual(len(index.search("precipitation")), 1)
+        config.write_text('{"model": null}', encoding="utf-8")
+        self.assertFalse(index.search("precipitation"))
+
+    def test_local_encoder_never_requests_remote_models(self):
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from search import LocalEncoder
+        model = Mock()
+        module = SimpleNamespace(SentenceTransformer=Mock(return_value=model))
+        with patch.dict(sys.modules, {"sentence_transformers": module}):
+            LocalEncoder(self.folder)
+        module.SentenceTransformer.assert_called_once_with(
+            str(self.folder), device="cpu", local_files_only=True, trust_remote_code=False)
+
+    def test_neural_model_change_rebuilds_vectors(self):
+        import json
+        folder = self.folder.parent / "model"
+        folder.mkdir()
+        settings = folder / "config.json"
+        settings.write_text("{}", encoding="utf-8")
+        (self.folder.parent / "neural.json").write_text(
+            json.dumps({"model": str(folder)}), encoding="utf-8")
+        index = Index(self.folder.parent / "changed.sqlite")
+        index.sync(self.records)
+
+        class Encoder:
+            def __init__(self):
+                self.calls = 0
+            def encode(self, texts):
+                self.calls += 1
+                return [[1.0, 0.0] for _ in texts]
+
+        encoder = Encoder()
+        factory = lambda path, signature: encoder
+        index.neural.prepare(factory)
+        calls = encoder.calls
+        settings.write_text('{"revision": 2}', encoding="utf-8")
+        index.neural.prepare(factory)
+        self.assertGreater(encoder.calls, calls)
+
     def test_hybrid_search_learns_local_context(self):
         index = Index(self.folder.parent / "hybrid.sqlite")
         rows = []

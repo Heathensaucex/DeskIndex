@@ -7,6 +7,9 @@ import difflib
 from pathlib import Path
 import re
 import sqlite3
+import struct
+import threading
+from functools import lru_cache
 from contextlib import closing
 
 STOPWORDS = {
@@ -194,11 +197,205 @@ class SemanticIndex:
         return related_terms
 
 
+def neural_config(path):
+    """Read an opt-in local model setting. Missing settings keep neural search off."""
+    try:
+        value = json.loads(path.read_text(encoding="utf-8")).get("model")
+        return Path(value) if isinstance(value, str) and value else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def model_signature(folder):
+    """Detect replaced model files without reading large weight files."""
+    folder = folder.resolve()
+    if not folder.is_dir() or not any((folder / name).is_file() for name in ("modules.json", "config.json")):
+        raise ValueError("Choose a local sentence-transformer model folder.")
+    files = []
+    for path in sorted(folder.rglob("*")):
+        if path.is_file():
+            stat = path.stat()
+            files.append((str(path.relative_to(folder)), stat.st_size, stat.st_mtime_ns))
+    return hashlib.sha256(json.dumps([str(folder), files]).encode()).hexdigest()
+
+
+class LocalEncoder:
+    """Load only an existing local model. No model downloads or remote code."""
+
+    def __init__(self, folder):
+        try:
+            from sentence_transformers import SentenceTransformer
+        except ImportError as error:
+            raise ValueError("Install sentence-transformers in the app's Python environment.") from error
+        self.model = SentenceTransformer(str(folder), device="cpu", local_files_only=True,
+                                         trust_remote_code=False)
+        self.lock = threading.Lock()
+
+    def encode(self, texts):
+        with self.lock:
+            values = self.model.encode(texts, normalize_embeddings=True, convert_to_numpy=True,
+                                       show_progress_bar=False)
+        return values.tolist()
+
+    @lru_cache(maxsize=128)
+    def query(self, text):
+        return self.encode([text])[0]
+
+
+_ENCODER_LOCK = threading.Lock()
+_ENCODER = None
+
+
+def local_encoder(folder, signature):
+    # Multiple indexes in one library can share the same loaded model.
+    global _ENCODER
+    with _ENCODER_LOCK:
+        if _ENCODER is None or _ENCODER[0] != signature:
+            _ENCODER = (signature, LocalEncoder(folder))
+        return _ENCODER[1]
+
+
+def pack_vector(values):
+    norm = math.sqrt(sum(float(value) ** 2 for value in values))
+    if not norm or not math.isfinite(norm):
+        raise ValueError("The model returned an invalid embedding.")
+    return struct.pack("<" + "f" * len(values), *(float(value) / norm for value in values))
+
+
+def unpack_vector(blob):
+    return struct.unpack("<" + "f" * (len(blob) // 4), blob)
+
+
+class NeuralSearch:
+    """Optional local passage vectors. Build in a worker and search a cached matrix."""
+
+    def __init__(self, database, config):
+        self.database = database
+        self.config = config
+        self.state = None
+        self.generation = 0
+        self.build_lock = threading.Lock()
+        self.state_lock = threading.Lock()
+
+    def invalidate(self):
+        with self.state_lock:
+            self.generation += 1
+            self.state = None
+
+    def prepare(self, encoder_factory=local_encoder):
+        with self.build_lock:
+            folder = neural_config(self.config)
+            if not folder:
+                self.state = None
+                return
+            generation = self.generation
+            signature = model_signature(folder)
+            encoder = encoder_factory(folder, signature)
+            with closing(sqlite3.connect(self.database)) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                old = db.execute("SELECT signature FROM neural_meta WHERE id=1").fetchone()
+                if not old or old[0] != signature:
+                    db.execute("DELETE FROM neural_vectors")
+                    db.execute("INSERT OR REPLACE INTO neural_meta VALUES(1,?)", (signature,))
+                missing = db.execute("""
+                    SELECT id,digest,heading,content FROM docs
+                    WHERE NOT EXISTS (SELECT 1 FROM neural_vectors WHERE doc=docs.id)
+                """).fetchall()
+
+            for offset in range(0, len(missing), 32):
+                if generation != self.generation or neural_config(self.config) != folder:
+                    return
+                documents = missing[offset:offset+32]
+                parts = [(doc, digest, part, text, heading + "\n" + text)
+                         for doc, digest, heading, content in documents
+                         for part, text in enumerate(list(passages(content)) or [heading])]
+                vectors = []
+                for start in range(0, len(parts), 32):
+                    batch = parts[start:start+32]
+                    values = encoder.encode([item[4] for item in batch])
+                    if len(values) != len(batch):
+                        raise ValueError("The model returned an unexpected number of embeddings.")
+                    vectors.extend(pack_vector(value) for value in values)
+                if generation != self.generation or neural_config(self.config) != folder:
+                    return
+                with closing(sqlite3.connect(self.database)) as db, db:
+                    db.execute("BEGIN IMMEDIATE")
+                    model = db.execute("SELECT signature FROM neural_meta WHERE id=1").fetchone()
+                    if not model or model[0] != signature:
+                        return
+                    valid = {doc: digest for doc, digest, _, _ in documents
+                             if db.execute("SELECT digest FROM docs WHERE id=?", (doc,)).fetchone() == (digest,)}
+                    db.executemany("INSERT OR REPLACE INTO neural_vectors VALUES(?,?,?,?)",
+                                   ((doc, part, text, vector)
+                                    for (doc, digest, part, text, _), vector in zip(parts, vectors)
+                                    if valid.get(doc) == digest))
+
+            with closing(sqlite3.connect(self.database)) as db:
+                rows = db.execute("""
+                    SELECT d.id,d.source,d.heading,d.keywords,v.text,v.vector
+                    FROM neural_vectors v JOIN docs d ON d.id=v.doc ORDER BY d.id,v.part
+                """).fetchall()
+            if generation != self.generation or neural_config(self.config) != folder:
+                return
+            if not rows:
+                self.state = None
+                return
+            dimension = len(rows[0][-1]) // 4
+            if not dimension or any(len(row[-1]) != dimension * 4 for row in rows):
+                raise ValueError("Embedding dimensions changed. Select the model again to rebuild.")
+            try:
+                import numpy as np
+            except ImportError:
+                matrix = [unpack_vector(row[-1]) for row in rows]
+                numpy = None
+            else:
+                matrix = np.frombuffer(b"".join(row[-1] for row in rows), dtype="<f4").reshape(-1, dimension)
+                numpy = np
+            with self.state_lock:
+                if generation == self.generation:
+                    self.folder = folder
+                    self.state = (encoder, [row[:-1] for row in rows], matrix, numpy, dimension)
+
+    def search(self, query, source, limit):
+        state = self.state
+        if not state or neural_config(self.config) != self.folder or not query.strip() or limit <= 0:
+            return []
+        encoder, rows, matrix, numpy, dimension = state
+        try:
+            vector = unpack_vector(pack_vector(encoder.query(query)))
+            if len(vector) != dimension:
+                return []
+            if numpy is None:
+                scores = [sum(a*b for a, b in zip(row, vector)) for row in matrix]
+            else:
+                scores = matrix @ numpy.asarray(vector, dtype="float32")
+            if numpy is not None and not source:
+                size = min(limit, len(rows))
+                selected = numpy.argpartition(-scores, size-1)[:size]
+                order = sorted(selected, key=lambda i: -scores[i])
+            else:
+                order = sorted((i for i, row in enumerate(rows) if not source or row[1] == source),
+                               key=lambda i: -scores[i])
+            hits = []
+            for i in order[:limit]:
+                if scores[i] < 0.35:
+                    break
+                doc, name, heading, keywords, text = rows[i]
+                hits.append((dict(doc=doc, source=name, heading=heading, keywords=keywords,
+                                  passage=text, score=-float(scores[i])), float(scores[i])))
+            return hits
+        except (ValueError, RuntimeError, OSError):
+            # Keyword retrieval remains usable if the optional model fails.
+            self.state = None
+            return []
+
+
 class Index:
     """One local SQLite file per collection. Call sync with a complete snapshot."""
 
-    def __init__(self, path, synonyms=None):
+    def __init__(self, path, synonyms=None, *, neural_settings=None):
         self.path = path
+        self.neural = NeuralSearch(path, neural_settings or Path(path).parent / "neural.json")
         self.learning = None
         self.synonyms = SYNONYMS if synonyms is None else synonyms
         with closing(sqlite3.connect(path)) as db:
@@ -216,6 +413,9 @@ class Index:
                     term TEXT, feature TEXT, weight REAL, PRIMARY KEY(term,feature));
                 CREATE INDEX IF NOT EXISTS semantic_feature ON semantic_vectors(feature,term);
                 CREATE TABLE IF NOT EXISTS semantic_version(id INTEGER PRIMARY KEY, version INTEGER);
+                CREATE TABLE IF NOT EXISTS neural_vectors(
+                    doc INTEGER, part INTEGER, text TEXT, vector BLOB, PRIMARY KEY(doc,part));
+                CREATE TABLE IF NOT EXISTS neural_meta(id INTEGER PRIMARY KEY, signature TEXT);
             """)
 
     def sync(self, records):
@@ -240,6 +440,7 @@ class Index:
             for key in previous.values():
                 for table in ("terms", "partial"):
                     db.execute(f"DELETE FROM {table} WHERE doc=?", (key,))
+                db.execute("DELETE FROM neural_vectors WHERE doc=?", (key,))
                 db.execute("DELETE FROM docs WHERE id=?", (key,))
             if added or previous or not db.execute("SELECT 1 FROM spellings LIMIT 1").fetchone():
                 db.execute("DELETE FROM spellings")
@@ -249,9 +450,11 @@ class Index:
             version = db.execute("SELECT version FROM semantic_version WHERE id=1").fetchone()
             if added or previous or not version or version[0] != SemanticIndex.VERSION:
                 SemanticIndex.rebuild(db)
+            if added or previous:
+                self.neural.invalidate()
             return added, len(previous)
 
-    def search(self, query, limit=30, *, evidence=False, source=None, pool=False):
+    def search(self, query, limit=30, *, evidence=False, source=None, pool=False, neural=True):
         terms = list(dict.fromkeys(words(query)))[:16]
         keys = [t for t in terms if t not in STOPWORDS] or terms
         phrases = [" ".join(words(s)) for s in re.findall(r'"([^"]+)"', query) if words(s)]
@@ -340,8 +543,18 @@ class Index:
                         candidates[identity] = ((5, row["score"]), row)
                     semantic_scores[identity] = max(semantic_scores.get(identity, 0), similarity)
 
+            neural_scores = {}
+            if neural and not phrases:
+                for row, similarity in self.neural.search(query, source, max(80, limit * 3)):
+                    identity = (row["doc"], row["passage"]) if evidence else row["doc"]
+                    if identity not in candidates:
+                        candidates[identity] = ((6, row["score"]), row)
+                    neural_scores[identity] = max(neural_scores.get(identity, 0), similarity)
+
             ranked = sorted(candidates.items(), key=lambda item: item[1][0])
             lexical_order = {key: n for n, (key, (rank, _)) in enumerate(ranked, 1) if rank[0] < 5}
+            neural_order = {key: n for n, (key, _) in enumerate(
+                sorted(neural_scores.items(), key=lambda item: -item[1]), 1)}
             semantic_order = {key: n for n, (key, _) in enumerate(
                 sorted(semantic_scores.items(), key=lambda item: -item[1]), 1)}
 
@@ -350,7 +563,8 @@ class Index:
                 lexical = 1 / (60 + lexical_order[key]) if key in lexical_order else 0
                 semantic = 0.5 / (60 + semantic_order[key]) if key in semantic_order else 0
                 # Keep direct matches first, then combine the two rankings.
-                return (rank[0] != 0, -(lexical + semantic), rank)
+                neural = 0.8 / (60 + neural_order[key]) if key in neural_order else 0
+                return (rank[0] != 0, -(lexical + semantic + neural), rank)
 
             ranked.sort(key=fusion)
 
@@ -377,8 +591,10 @@ class Index:
                                     content=text, snippet=row["passage"], rank=fusion((identity, (rank, row)))))
                 if identity in semantic_scores:
                     results[-1]["semantic_similarity"] = round(semantic_scores[identity], 3)
-                if rank[0] == 5:
-                    results[-1]["match_type"] = "semantic"
+                if identity in neural_scores:
+                    results[-1]["neural_similarity"] = round(neural_scores[identity], 3)
+                if rank[0] in (5, 6):
+                    results[-1]["match_type"] = "semantic" if rank[0] == 5 else "neural"
                 if pool and evidence:
                     results[-1]["result_id"] = identities[doc]
                 if len(results)>=limit:
