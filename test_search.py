@@ -184,6 +184,58 @@ class IndexTests(unittest.TestCase):
             pending.pop()()
             self.assertNotIn(("Echo", "mint"), app.results.pages)
 
+    def test_learned_order(self):
+        from search import Relevance
+        rows = [dict(source="Garden", heading=str(i), content=f"Mint {i}") for i in range(12)]
+        model = Relevance(self.folder)
+        for _ in range(10):
+            model.reward("Mint leaves", rows[-1], 4)
+        restored = Relevance(self.folder)
+        self.assertEqual(restored.rank(" MINT  leaves ", rows).index(rows[-1]), 4)
+        self.assertEqual(restored.rank("Mint", rows), rows)
+        self.assertEqual(Relevance(self.folder.parent).rank("Mint leaves", rows), rows)
+        rows[-1]["content"] = "Basil"
+        self.assertEqual(restored.rank("Mint leaves", rows), rows)
+
+    def test_result_gestures(self):
+        import tkinter as tk
+        from deskindex import DeskIndex
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("Desktop unavailable")
+        self.addCleanup(root.destroy)
+        root.attributes("-alpha", 0)
+        self.file.write_text("".join(f"# Plot {i}\nMint bed {i}\n" for i in range(6)), encoding="utf8")
+        app = DeskIndex(root, self.folder)
+        app.query.set("mint")
+        app.submit()
+        root.update()
+        cards = app.cards.cards
+        self.assertEqual([c["open"] for c in cards], [True]*4 + [False]*2)
+        self.assertFalse(any(c["credit"] for c in cards))
+        card = cards[4]
+        box = app.box
+        def click(index):
+            box.see(index)
+            root.update()
+            x, y, w, h = box.bbox(index)
+            for event in ("<Button-1>", "<ButtonRelease-1>"):
+                box.event_generate(event, x=x+1, y=y+h//2)
+            root.update()
+        click(card["start"])
+        self.assertTrue(card["open"])
+        self.assertEqual(card["credit"], 2)
+        click(card["body"])
+        box.tag_add("sel", card["body"], card["end"])
+        with patch.object(box, "clipboard_clear"), patch.object(box, "clipboard_append") as copy:
+            box.event_generate("<<Copy>>")
+            copy.assert_called_once()
+        self.assertEqual(card["credit"], 4)
+        winner = card["row"]["heading"]
+        app.submit()
+        self.assertEqual(cards[2]["row"]["heading"], winner)
+
     def test_rank(self):
         self.assertEqual(self.titles("mint")[0], "Mint lemonade")
 

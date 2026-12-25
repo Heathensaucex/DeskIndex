@@ -10,17 +10,21 @@ entirely offline. Results take you to a specific section or spreadsheet row.
 Echo, the optional AI assistant, can use a local model or send a question and
 matching excerpts to an online model.
 
-## What I'm working on
+## Personalized results
 
-My next feature is **personalized search ranking**. The idea is to let you mark
-a result as helpful for the words you used to find it. For example, if you
-search for `bike` and choose a tire repair guide, DeskIndex could move that
-guide higher the next time you search for `bike`, while leaving results for
-`weekend trips` alone.
+The first four results open automatically. Click a title or preview to expand
+or collapse it. The preview shows a short excerpt.
 
-I plan to keep that feedback local to each library so the ranking can adapt to
-your vocabulary and routines. In the current alpha, stars save favorites and
-have no effect on search order.
+For each search, the app remembers clicks on result text (1 point), manual
+expansion or text selection (2), and copying selected text (4). Only the
+strongest action per result per display counts. Automatic highlighting and
+opening earn nothing. Repeating the same search ignores case and extra spaces.
+A result can move up at most seven places among matches. Stars still save favorites.
+
+Each library keeps totals in `relevance.sqlite`, keyed by hashes of the query
+and result. It stores no clipboard contents or event history. Hashes are not
+encryption. Close the app and remove that database to reset learned rankings.
+Editing a result's text gives it a fresh score.
 
 ## Design goals
 

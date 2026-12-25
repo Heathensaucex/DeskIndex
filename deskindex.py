@@ -13,9 +13,9 @@ import subprocess
 import sys
 
 if __package__:
-    from .search import Documents, Index, fingerprint, gather_evidence, group_topics, import_file, library_root, local_answer, online_answer
+    from .search import Documents, Index, Relevance, fingerprint, gather_evidence, group_topics, import_file, library_root, local_answer, online_answer
 else:
-    from search import Documents, Index, fingerprint, gather_evidence, group_topics, import_file, library_root, local_answer, online_answer
+    from search import Documents, Index, Relevance, fingerprint, gather_evidence, group_topics, import_file, library_root, local_answer, online_answer
 
 
 def choose_files(parent, folder):
@@ -163,6 +163,94 @@ def topic_browser(parent, groups):
     select()
     window.bind("<Escape>", lambda event: window.destroy())
     return window
+
+
+class ResultCards:
+    """Attach one set of gesture handlers per text widget across redraws."""
+    def __init__(self, box, learning):
+        self.box = box
+        self.learning = learning
+        self.cards = []
+        self.query = ""
+        box.bind("<ButtonRelease-1>", self.release)
+        box.bind("<<Copy>>", self.copy)
+        box.bind("<KeyRelease>", lambda event: self.selected(2))
+        box.tag_configure("fold", foreground=MINT)
+        box.tag_bind("fold", "<Enter>", lambda event: box.configure(cursor="hand2"))
+        box.tag_bind("fold", "<Leave>", lambda event: box.configure(cursor=""))
+
+    def reset(self, query):
+        self.query = query
+        self.cards.clear()
+        self.box.delete("1.0", "end")
+
+    def heading(self, row, title, style, meta):
+        box = self.box
+        index = len(self.cards)
+        start = box.index("end-1c")
+        box.insert("end", "\u25be ", (style, f"down{index}", "fold"))
+        box.insert("end", "\u25b8 ", (style, f"right{index}", "fold"))
+        box.insert("end", title + "\n", (style, "fold"))
+        brief = re.sub(r"(?im)^(keywords|image):.*$", "", row.get("summary") or row["content"])
+        brief = " ".join(re.sub(r"[*#`]", "", brief).split())
+        brief = brief[:100].rstrip() + ("..." if len(brief) > 100 else "")
+        box.insert("end", brief + "\n", ("fold", meta))
+        return start, box.index("end-1c")
+
+    def finish(self, row, bounds):
+        start, body = bounds
+        i = len(self.cards)
+        end = self.box.index("end-1c")
+        self.box.tag_add(f"body{i}", body, end)
+        self.box.tag_raise(f"body{i}")
+        self.cards.append(dict(row=row, start=start, body=body, end=end, credit=0))
+        self.expand(i, i < 4)
+
+    def expand(self, i, opened):
+        self.cards[i]["open"] = opened
+        for tag, hidden in (("body", not opened), ("right", opened), ("down", not opened)):
+            self.box.tag_configure(f"{tag}{i}", elide=hidden)
+
+    def credit(self, card, points):
+        # Upgrade a click to a selection or copy instead of counting all three.
+        if points > card["credit"]:
+            try:
+                self.learning.reward(self.query, card["row"], points - card["credit"])
+                card["credit"] = points
+            except sqlite3.Error:
+                pass
+
+    def selected(self, points):
+        box = self.box
+        if not box.tag_ranges("sel"):
+            return False
+        for card in self.cards:
+            stop = card["end"] if card["open"] else card["body"]
+            if box.compare("sel.first", "<", stop) and box.compare("sel.last", ">", card["start"]):
+                self.credit(card, points)
+        return True
+
+    def copy(self, event=None):
+        if self.selected(4):
+            text = self.box.tk.call(self.box._w, "get", "-displaychars", "sel.first", "sel.last")
+            self.box.clipboard_clear()
+            self.box.clipboard_append(text)
+            return "break"
+
+    def release(self, event):
+        if self.selected(2):
+            return
+        box = self.box
+        pos = box.index(f"@{event.x},{event.y}")
+        for i, card in enumerate(self.cards):
+            if box.compare(pos, ">=", card["start"]) and box.compare(pos, "<", card["end"]):
+                if box.compare(pos, "<", card["body"]):
+                    self.expand(i, not card["open"])
+                    if card["open"]:
+                        self.credit(card, 2)
+                else:
+                    self.credit(card, 1)
+                return
 
 
 class SearchTabs:
@@ -320,6 +408,8 @@ class DeskIndex:
         self.box.tag_configure("match", background="#254f50")
         self.box.tag_bind("star", "<Button-1>", self.star)
         self.box.bind("<Button-1>", self.read, add="+")
+        self.learning = Relevance(folder.parent)
+        self.cards = ResultCards(self.box, self.learning)
         self.zoom(0)
         self.index = Index(folder.parent / "passages.sqlite")
         self.results.open(None)
@@ -494,7 +584,7 @@ class DeskIndex:
         if self.results.active and self.results.active[0] != "Search":
             return
         query = self.query.get().strip()
-        rows = self.index.search(query, max(1, len(self.records)))
+        rows = self.learning.rank(query, self.index.search(query, max(1, len(self.records))))
         with closing(sqlite3.connect(self.folder.parent / "library.sqlite")) as db, db:
             saved = {(s, h): (seen or 0, star) for s, h, seen, star in db.execute("SELECT * FROM saved")}
         for name, tab in self.tabs.items():
@@ -506,25 +596,26 @@ class DeskIndex:
             seen, star = saved.get(key, (0, 0))
             if self.filter == "Recent" and not seen or self.filter == "Favorites" and not star:
                 continue
-            items.append((seen, star, key, row["content"]))
+            items.append((seen, star, key, row))
         if self.filter == "Recent":
             items.sort(key=lambda item: -item[0])
         self.status.configure(text=f"{len(items)} sections   /   {self.filter}   ·   Click a star to save")
         box = self.box
         box.configure(state="normal")
-        box.delete("1.0", "end")
+        self.cards.reset(query)
         self.ranges = []
-        for _, star, key, content in items[:60]:
+        for _, star, key, row in items[:60]:
             start = int(box.index("end-1c").split(".")[0])
             box.insert("end", "★  " if star else "☆  ", "star")
-            box.insert("end", key[1]+"\n", "title")
+            bounds = self.cards.heading(row, key[1], "title", "meta")
             box.insert("end", key[0]+"\n", "meta")
             body = box.index("end-1c")
-            box.insert("end", content+"\n\n")
+            box.insert("end", row["content"]+"\n\n")
             for term in re.findall(r"\w{3,}", query)[:3]:
                 match = box.search(term, body, stopindex="end", nocase=True)
                 if match:
                     box.tag_add("match", match, f"{match}+{len(term)}c")
+            self.cards.finish(row, bounds)
             self.ranges.append((start, int(box.index("end-1c").split(".")[0]), key))
         if not items:
             box.insert("end", "No results in this view. Try All or shorten the search.")

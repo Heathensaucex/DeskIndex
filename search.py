@@ -506,3 +506,43 @@ def online_answer(question, rows):
                        capture_output=True, check=True, timeout=120,
                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return answer.read_text(encoding="utf-8").strip() or "No answer returned."
+
+
+class Relevance:
+    """Small, query-specific boosts stored separately from the search index."""
+
+    def __init__(self, folder):
+        self.path = folder / "relevance.sqlite"
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS boosts(
+                phrase TEXT, result TEXT, points INTEGER, PRIMARY KEY(phrase,result))""")
+
+    @staticmethod
+    def phrase(query):
+        return hashlib.sha256(" ".join(query.casefold().split()).encode()).hexdigest()
+
+    @staticmethod
+    def identity(row):
+        fields = [row[key] for key in ("source", "heading", "content")]
+        return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+
+    def reward(self, query, row, points):
+        if not query.strip() or points <= 0:
+            return
+        with closing(sqlite3.connect(self.path, timeout=0.2)) as db, db:
+            db.execute("""INSERT INTO boosts VALUES(?,?,?)
+                ON CONFLICT(phrase,result) DO UPDATE SET points=min(12, points+excluded.points)""",
+                       (self.phrase(query), self.identity(row), min(points, 12)))
+
+    def rank(self, query, rows):
+        if not query.strip():
+            return rows
+        with closing(sqlite3.connect(self.path)) as db:
+            scores = dict(db.execute("SELECT result,points FROM boosts WHERE phrase=?", (self.phrase(query),)))
+        if not scores:
+            return rows
+
+        def position(pair):
+            index, row = pair
+            return index - scores.get(self.identity(row), 0) * 0.6
+        return [row for _, row in sorted(enumerate(rows), key=position)]
