@@ -80,16 +80,23 @@ the suggested labels. To set a specific label, put a line such as
 `Category: Garden planning` in the section body. Suggestions may change as the
 collection grows. Browsing never rewrites the original files.
 
-## Optional Echo answers
+## Search tabs and Echo
 
-**Ask Echo** or **Ctrl+Enter** opens an online preview. Choosing **Send to online Echo**
-shares the question, source labels and displayed excerpts with OpenAI through
-the signed-in Codex CLI. Install Codex on the command path and sign in with
-ChatGPT to use this option. Online Echo requests GPT-6.1 Terra with low
-reasoning effort and has no automatic model fallback. Search and preview stay local. Neither mode
-automatically switches to the other.
+Press **Enter** to keep a search in a tab. **Ctrl+T** starts a new search,
+**Ctrl+W** closes a result, and **Tabs** lists all open results in this session.
+Returning to a question reuses its answer. Close its tab to ask again.
+Closing a tab does not cancel a request already sent.
 
-Enter a question and select **Offline Echo** to preview numbered passages. Search and preview need no model. Only the separate send button submits the question, source names, headings and excerpts to a server you operate on 127.0.0.1 port 8080. It must implement POST /v1/chat/completions, accept the model alias `local` and run without authentication. No model is bundled. Use a trusted local server that does not forward prompts.
+**Ask Echo** or **Ctrl+Enter** immediately sends the question, source labels and
+matching excerpts to OpenAI through the signed-in Codex CLI. Install Codex on
+the command path and sign in with ChatGPT for online answers. Online Echo
+requests GPT-6.1 Terra with low reasoning effort. Ordinary search stays local.
+
+**Offline Echo** sends the same kind of request directly to a server you operate
+on 127.0.0.1 port 8080. It must implement POST /v1/chat/completions, accept the
+model alias `local` and run without authentication. No model is bundled.
+Use a trusted local server that does not forward prompts. Neither mode switches
+automatically to the other.
 
 The local mode requests bracketed citations and flags missing or out-of-range references. Check the passages for accuracy. A valid number alone cannot establish support.
 

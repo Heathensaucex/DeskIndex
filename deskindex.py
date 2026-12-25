@@ -165,6 +165,98 @@ def topic_browser(parent, groups):
     return window
 
 
+class SearchTabs:
+    """Keep the live search and submitted results in one window."""
+    def __init__(self, parent, activate):
+        self.activate = activate
+        self.pages = {}
+        self.active = None
+        self.bar = tk.Frame(parent, bg=BG)
+        self.bar.pack(fill="x", pady=3)
+        for label, command in [("+ New", lambda: self.open(None)), ("Close", self.close)]:
+            tk.Button(self.bar, text=label, command=command, bg=PANEL, fg=TEXT,
+                      relief="flat", padx=8).pack(side="right", padx=1)
+        more = tk.Menubutton(self.bar, text="Tabs", bg=PANEL, fg=MINT)
+        self.menu = tk.Menu(more, tearoff=False)
+        more.configure(menu=self.menu)
+        more.pack(side="right")
+        self.strip = tk.Frame(self.bar, bg=BG)
+        self.strip.pack(fill="x", expand=True)
+
+    def open(self, key):
+        if key not in self.pages:
+            self.pages[key] = {}
+        self.active = key
+        for widget in self.strip.winfo_children():
+            widget.destroy()
+        self.menu.delete(0, "end")
+        keys = list(self.pages)
+        start = max(0, min(keys.index(key)-1, len(keys)-3))
+        for i, item in enumerate(keys):
+            label = "Search" if item is None else " / ".join(item)
+            select = lambda value=item: self.open(value)
+            self.menu.add_command(label=label[:90], command=select)
+            if start <= i < start+3:
+                tk.Button(self.strip, text=label[:25], width=1, command=select, relief="flat",
+                          bg=MINT if item == key else PANEL, fg=BG if item == key else TEXT
+                          ).pack(side="left", fill="x", expand=True, padx=1)
+        page = self.pages[key]
+        self.activate(key, page)
+        return page
+
+    def close(self):
+        key = self.active
+        if key is None:
+            self.open(None)
+            return
+        keys = list(self.pages)
+        page = self.pages.pop(key)
+        if "box" in page:
+            box = page["box"]
+            if getattr(box, "reply_timer", None):
+                box.after_cancel(box.reply_timer)
+            getattr(box, "frame", box).destroy()
+        self.open(keys[keys.index(key)-1])
+
+
+def answer_in_tab(box, question, rows, provider, offline):
+    from queue import SimpleQueue
+
+    box.delete("1.0", "end")
+    box.insert("end", question + "\n\n", "title")
+    box.mark_set("reply", "end-1c")
+    box.mark_gravity("reply", "left")
+    box.insert("end", "Asking Echo...\n\n" if rows else "No supporting passages found.")
+    for n, row in enumerate(rows, 1):
+        box.insert("end", f'[{n}] {row["heading"]} / {row["source"]}\n', "meta")
+        box.insert("end", row["content"] + "\n\n")
+    box.configure(state="disabled")
+    if not rows:
+        return
+    replies = SimpleQueue()
+
+    def worker():
+        try:
+            replies.put(provider(question, rows))
+        except Exception:
+            replies.put("Local model unavailable. Check your server." if offline else
+                        "Online Echo unavailable. Check Codex sign-in or try Offline Echo.")
+
+    def poll():
+        if replies.empty():
+            box.reply_timer = box.after(100, poll)
+            return
+        box.reply_timer = None
+        box.configure(state="normal")
+        box.delete("reply", "reply lineend")
+        box.insert("reply", replies.get())
+        box.configure(state="disabled")
+        box.yview_moveto(0)
+
+    threading.Thread(target=worker, daemon=True).start()
+    poll()
+
+
 class DeskIndex:
     def __init__(self, root, folder, name='Default'):
         self.root, self.folder = root, folder
@@ -211,6 +303,11 @@ class DeskIndex:
         self.button(actions, "Offline Echo", lambda: self.ask(offline=True), "right")
         self.button(actions, "Ask Echo", self.ask, "right")
         entry.bind("<Control-Return>", lambda event: self.ask())
+        self.entry = entry
+        self.results = SearchTabs(root, self.activate)
+        entry.bind("<Return>", lambda event: self.submit())
+        root.bind("<Control-t>", lambda event: self.results.open(None))
+        root.bind("<Control-w>", lambda event: self.results.close())
         self.status = tk.Label(root, bg=BG, fg=MINT, anchor="w", font=("Segoe UI", 10))
         self.status.pack(fill="x", pady=7)
         self.box = scrolledtext.ScrolledText(root, bg=PANEL, fg=TEXT, wrap="word",
@@ -223,6 +320,7 @@ class DeskIndex:
         self.box.bind("<Button-1>", self.read, add="+")
         self.zoom(0)
         self.index = Index(folder.parent / "passages.sqlite")
+        self.results.open(None)
         self.snapshot = None
         self.records = []
         self.reload()
@@ -269,52 +367,47 @@ class DeskIndex:
         finally:
             self.root.after(3000, self.watch)
 
+    def activate(self, key, page):
+        if self.timer:
+            self.root.after_cancel(self.timer)
+            self.timer = None
+        self.box.pack_forget()
+        for other in self.results.pages.values():
+            if "box" in other:
+                other["box"].pack_forget()
+        self.restoring = True
+        self.query.set(key[-1] if key else "")
+        self.restoring = False
+        self.entry.focus_set()
+        self.entry.select_range(0, "end")
+        if key and key[0] != "Search":
+            if "box" not in page:
+                page["box"] = scrolledtext.ScrolledText(self.root, bg=PANEL, fg=TEXT, wrap="word",
+                                                         relief="flat", padx=16, pady=10)
+                page["box"].tag_configure("meta", foreground=MINT)
+            page["box"].configure(font=("Segoe UI", self.size))
+            page["box"].pack(fill="both", expand=True)
+            self.status.configure(text=key[0])
+        else:
+            self.box.pack(fill="both", expand=True)
+            if hasattr(self, "records"):
+                self.render()
+
+    def submit(self):
+        question = self.query.get().strip()
+        self.results.open(("Search", question) if question else None)
+
     def ask(self, *, offline=False):
         question = self.query.get().strip()
-        rows = self.index.search(question, 5, evidence=True)
-        if not rows:
-            self.status.configure(text="Enter a question with matching terms first.")
+        if not question:
+            self.status.configure(text="Enter a question first.")
             return
-        window = tk.Toplevel(self.root)
-        window.title("Offline Echo" if offline else "Ask Echo / Online")
-        window.configure(bg=BG, padx=14, pady=12)
-        notice = ("Use a trusted local model that stays offline." if offline else
-                  "Review before sending. Codex will send this question, source labels and excerpts "
-                  "to OpenAI. Only send material you can share.")
-        tk.Label(window, text=notice, bg=BG, fg=MINT, wraplength=480).pack(fill="x")
-        box = scrolledtext.ScrolledText(window, bg=PANEL, fg=TEXT, wrap="word",
-                                        font=("Segoe UI", 11), padx=14, pady=10, width=64)
-        box.pack(expand=True, fill="both")
-        box.insert("end", question + "\n\n")
-        for i, row in enumerate(rows, 1):
-            box.insert("end", f'[{i}] {row["heading"]} / {row["source"]}\n{row["content"]}\n\n')
-        box.configure(state="disabled")
-
-        def send():
-            run.configure(state="disabled", text="Asking Echo...")
-            output = []
-
-            def worker():
-                try:
-                    output.append(local_answer(question, rows) if offline else online_answer(question, rows))
-                except Exception:
-                    output.append("Local model unavailable. Check your server." if offline else
-                                  "Online Echo unavailable. Check Codex sign-in or use Offline Echo.")
-
-            def poll():
-                if not output:
-                    window.after(100, poll)
-                    return
-                box.configure(state="normal")
-                box.insert("1.0", output[0] + "\n\n")
-                box.configure(state="disabled")
-                box.yview_moveto(0)
-                run.destroy()
-
-            threading.Thread(target=worker, daemon=True).start()
-            poll()
-
-        run = self.button(window, "Run Offline Echo" if offline else "Send to online Echo", send, "bottom")
+        key = ("Offline" if offline else "Echo", question)
+        page = self.results.open(key)
+        if not page.get("asked"):
+            page["asked"] = True
+            answer_in_tab(page["box"], question, self.index.search(question, 5, evidence=True),
+                          local_answer if offline else online_answer, offline)
 
     def row(self):
         frame = tk.Frame(self.root, bg=BG)
@@ -330,6 +423,10 @@ class DeskIndex:
 
     def zoom(self, step):
         self.size = min(20, max(10, self.size + step))
+        if hasattr(self, "results"):
+            for page in self.results.pages.values():
+                if "box" in page:
+                    page["box"].configure(font=("Segoe UI", self.size))
         self.box.configure(font=("Segoe UI", self.size))
         self.box.tag_configure("title", font=("Segoe UI", self.size+2, "bold"), spacing1=12)
 
@@ -345,13 +442,27 @@ class DeskIndex:
             self.status.configure(text="Refresh failed. Check files and UTF-8 encoding.")
 
     def delay(self, *_):
+        if self.restoring:
+            return
         if self.timer:
             self.root.after_cancel(self.timer)
-        self.timer = self.root.after(160, self.render)
+        self.timer = self.root.after(160, self.live_search)
+
+    def live_search(self):
+        self.timer = None
+        if self.results.active:
+            text = self.query.get()
+            self.results.open(None)
+            self.restoring = True
+            self.query.set(text)
+            self.restoring = False
+            self.entry.selection_clear()
+            self.entry.icursor("end")
+        self.render()
 
     def switch(self, name):
         self.filter = name
-        self.render()
+        self.submit()
 
     def key_at(self, event):
         line = int(self.box.index(f"@{event.x},{event.y}").split(".")[0])
@@ -375,6 +486,8 @@ class DeskIndex:
         self.save(self.key_at(event), False)
 
     def render(self):
+        if self.results.active and self.results.active[0] != "Search":
+            return
         query = self.query.get().strip()
         rows = self.index.search(query, max(1, len(self.records)))
         with closing(sqlite3.connect(self.folder.parent / "library.sqlite")) as db, db:

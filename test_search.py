@@ -136,6 +136,42 @@ class IndexTests(unittest.TestCase):
             self.assertEqual(online_answer("Mint?", self.records), "Mint [1]")
             run.assert_called_once()
 
+    def test_background_tabs(self):
+        import tkinter as tk
+        from deskindex import DeskIndex
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("Desktop unavailable")
+        self.addCleanup(root.destroy)
+        root.attributes("-alpha", 0)
+        app = DeskIndex(root, self.folder)
+        root.update()
+        app.entry.focus_force()
+        app.query.set("mint")
+        pending = []
+        with patch("deskindex.online_answer", return_value="Fresh herbs") as provider, patch(
+                "threading.Thread") as thread:
+            thread.return_value.start.side_effect = lambda: pending.append(thread.call_args.kwargs["target"])
+            app.entry.event_generate("<Control-Return>")
+            self.assertEqual(app.results.active, ("Echo", "mint"))
+            self.assertFalse(any(isinstance(w, tk.Toplevel) for w in root.winfo_children()))
+            app.query.set("bike")
+            app.entry.event_generate("<Return>")
+            pending.pop()()
+            root.after(170, root.quit)
+            root.mainloop()
+            self.assertEqual(app.results.active, ("Search", "bike"))
+            page = app.results.open(("Echo", "mint"))
+            self.assertIn("Fresh herbs", page["box"].get("1.0", "end"))
+            provider.assert_called_once()
+            app.results.close()
+            app.query.set("mint")
+            app.ask()
+            app.results.close()
+            pending.pop()()
+            self.assertNotIn(("Echo", "mint"), app.results.pages)
+
     def test_rank(self):
         self.assertEqual(self.titles("mint")[0], "Mint lemonade")
 
