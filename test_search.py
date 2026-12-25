@@ -20,6 +20,26 @@ class IndexTests(unittest.TestCase):
     def titles(self, query):
         return [row["heading"] for row in search_notes(self.records, query, self.folder)]
 
+    def test_reviewed_compilation(self):
+        from search import compilation_source, save_compilation
+        table = self.folder.parent / "inventory.csv"
+        table.write_text("Object,Location\nPot,Shed", encoding="utf-8")
+        source = compilation_source([self.file, table])
+        self.assertIn("Location: Shed", source)
+        self.assertNotIn(table.name, source)
+        with self.assertRaises(ValueError):
+            save_compilation(self.folder, source, "No guide")
+        guide = "## Pot returns\nKeywords: ceramic\nLeave pots in the shed."
+        saved = save_compilation(self.folder, source, guide)
+        with self.assertRaises(FileExistsError):
+            save_compilation(self.folder, source, guide)
+        self.assertEqual(saved.read_text(encoding="utf-8"), guide)
+        self.records = load_notes(self.folder)
+        self.assertIn("Pot returns", self.titles("ceramic"))
+        (self.folder / ".no-import").touch()
+        with self.assertRaises(ValueError):
+            compilation_source([self.file])
+
     def test_library_boundaries(self):
         home = self.folder.parent
         self.assertEqual(home, library_root(home, "Default"))
@@ -147,6 +167,45 @@ class IndexTests(unittest.TestCase):
         self.assertIn('model_reasoning_effort="medium"', echo_options(question))
         self.assertIn("Best estimate", echo_prompt(question, rows))
         self.assertEqual(gather_evidence(question, lambda q: []), [])
+
+    def test_compilation_review_window(self):
+        import tkinter as tk
+        from deskindex import DeskIndex, compile_files
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("Desktop unavailable")
+        self.addCleanup(root.destroy)
+        root.withdraw()
+        app = DeskIndex(root, self.folder)
+        (self.folder.parent / ".private").touch()
+        with patch("deskindex.filedialog.askopenfilenames", return_value=[str(self.file)]), patch(
+                "deskindex.messagebox.askyesno", return_value=False) as consent, patch(
+                "search.run_chatgpt", return_value="## First draft\nPlant tulips.") as provider:
+            compile_files(root, self.folder, app.reload)
+            window = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
+            action = next(w for w in window.winfo_children() if isinstance(w, tk.Button))
+            editor = next(w for w in window.winfo_children() if isinstance(w, tk.Frame)).winfo_children()[-1]
+            action.invoke()
+            provider.assert_not_called()
+            editor.delete("1.0", "end")
+            editor.insert("1.0", "Plant tulips.")
+            consent.return_value = True
+            action.invoke()
+            root.after(400, root.quit)
+            root.mainloop()
+            self.assertTrue(provider.call_args.args[0].endswith("Plant tulips."))
+            self.assertNotIn(SAMPLES, provider.call_args.args[0])
+            self.assertFalse(list(self.folder.glob("guide-*.md")))
+            self.assertEqual(action["text"], "Save and index guide")
+            editor.insert("end", " Use compost.")
+            action.invoke()
+            self.assertEqual(app.index.search("compost")[0]["heading"], "First draft")
+            app.query.set("compost")
+            consent.return_value = False
+            with patch("deskindex.answer_in_tab") as answer:
+                app.ask()
+                answer.assert_not_called()
 
     def test_background_tabs(self):
         import tkinter as tk

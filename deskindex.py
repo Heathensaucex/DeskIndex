@@ -13,8 +13,10 @@ import subprocess
 import sys
 
 if __package__:
+    from . import search
     from .search import Documents, EchoCore, Index, Relevance, fingerprint, group_topics, import_file, library_root, local_answer, online_answer
 else:
+    import search
     from search import Documents, EchoCore, Index, Relevance, fingerprint, group_topics, import_file, library_root, local_answer, online_answer
 
 
@@ -34,6 +36,86 @@ def choose_files(parent, folder):
     if errors:
         messagebox.showwarning("Skipped files", "\n".join(errors), parent=parent)
     return len(paths) - len(errors)
+
+
+def compile_files(parent, folder, refresh, find_client=None):
+    from queue import SimpleQueue
+
+    names = filedialog.askopenfilenames(parent=parent, filetypes=[
+        ("Notes and tables", "*.md *.txt *.csv *.tsv *.xlsx")])
+    if not names:
+        return
+    try:
+        original = search.compilation_source(map(Path, names))
+    except Exception as error:
+        messagebox.showerror("Cannot read files", str(error), parent=parent)
+        return
+
+    window = tk.Toplevel(parent)
+    window.title("Compile with ChatGPT")
+    status = tk.Label(window, text="Review and redact the text below. Only send material you are authorized to share.")
+    status.pack(padx=15, pady=10)
+    action = tk.Button(window)
+    action.pack(side="bottom", pady=10)
+    editor = scrolledtext.ScrolledText(window, wrap="word", width=90, height=25, undo=True)
+    editor.pack(fill="both", expand=True, padx=12)
+    editor.insert("1.0", original)
+    replies = SimpleQueue()
+
+    def save(source):
+        try:
+            search.save_compilation(folder, source, editor.get("1.0", "end-1c"))
+        except (ValueError, OSError) as error:
+            messagebox.showerror("Cannot save guide", str(error), parent=window)
+            return
+        window.destroy()
+        refresh()
+
+    def worker(source):
+        try:
+            client = find_client() if find_client else None
+            draft = search.run_chatgpt(search.compilation_prompt(source), client=client)
+            if not draft.startswith("## "):
+                raise ValueError("No formatted guide returned. Review your input and try again.")
+            replies.put((draft, None))
+        except ValueError as error:
+            replies.put((None, str(error)))
+        except Exception:
+            replies.put((None, "Check your Codex sign-in, connection and usage limits, or try a smaller batch."))
+
+    def poll(source):
+        if replies.empty():
+            window.after(150, poll, source)
+            return
+        draft, error = replies.get()
+        editor.configure(state="normal")
+        action.configure(state="normal")
+        if error:
+            status.configure(text=error)
+            return
+        editor.delete("1.0", "end")
+        editor.insert("1.0", draft)
+        editor.edit_reset()
+        status.configure(text="Check facts and edit the draft. Close to discard it.")
+        action.configure(text="Save and index guide", command=lambda: save(source))
+
+    def send():
+        source = editor.get("1.0", "end-1c").strip()
+        try:
+            search.compilation_target(folder, source)
+        except (ValueError, OSError) as error:
+            messagebox.showerror("Cannot compile", str(error), parent=window)
+            return
+        if not messagebox.askyesno("Online compilation",
+                "Send this text to OpenAI through Codex using your ChatGPT account?", parent=window):
+            return
+        action.configure(state="disabled")
+        editor.configure(state="disabled")
+        status.configure(text="Compiling online… Closing discards the result but cannot recall the request.")
+        threading.Thread(target=worker, args=(source,), daemon=True).start()
+        poll(source)
+
+    action.configure(text="Send to ChatGPT…", command=send)
 
 
 def library_menu(parent, home, active):
@@ -325,6 +407,13 @@ class SearchTabs:
         self.open(keys[keys.index(key)-1])
 
 
+def confirm_online(parent, home):
+    return not (home / ".private").exists() or messagebox.askyesno(
+        "Private library", "Ask Echo sends your question and matching passages to OpenAI. "
+        "Continue only if authorized. Choose No to cancel and use Offline Echo instead.",
+        parent=parent)
+
+
 def echo_provider(offline, model, online):
     if not offline:
         return "Echo", online
@@ -420,6 +509,7 @@ class DeskIndex:
         actions = self.row()
         self.button(actions, "+ Note", self.compose)
         self.button(actions, "Import files", self.import_files)
+        self.button(actions, "Compile with ChatGPT", lambda: compile_files(root, self.folder, self.reload))
         self.button(actions, "Local model", lambda: self.ask(offline=True, model=True), "right")
         self.button(actions, "Offline Echo", lambda: self.ask(offline=True), "right")
         self.button(actions, "Ask Echo", self.ask, "right")
@@ -448,6 +538,9 @@ class DeskIndex:
         self.snapshot = None
         self.records = []
         self.reload()
+        if any(row["heading"].startswith("Start here •") for row in self.records):
+            self.query.set("Start here")
+            entry.select_range(0, "end")
         root.after(3000, self.watch)
 
     def compose(self):
@@ -529,6 +622,8 @@ class DeskIndex:
         mode, provider = echo_provider(offline, model, online_answer)
         page, question, _ = self.results.question(mode, question)
         if not page.get("asked"):
+            if not offline and not confirm_online(self.root, self.folder.parent):
+                return
             page["asked"] = True
             def lookup(text):
                 return self.index.search(text, 20, evidence=True, pool=True)

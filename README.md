@@ -207,3 +207,20 @@ python -m unittest -v
 ```
 
 The tests use temporary folders and fictional examples.
+
+## Compile a guide with ChatGPT
+
+Select **Compile with ChatGPT** and choose text, Markdown, CSV, TSV or Excel
+files. Review the extracted text, including any spreadsheet values, and
+remove sensitive details. Confirm only if authorized to send it to OpenAI
+through Codex. This requires internet access and a ChatGPT sign-in in Codex.
+Use batches under 120,000 characters.
+
+Check the draft against the originals. Edit the headings, keywords and
+instructions before choosing **Save and index guide**. Closing without saving
+discards the draft. The same reviewed input cannot be saved twice in one
+library. Different batches may overlap. Ordinary file import stays offline.
+
+An empty file named `.private` in the library root (beside the notes folder)
+adds a confirmation before sending questions and passages through Ask Echo.
+This reminder does not encrypt files or provide access control.
