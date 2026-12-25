@@ -82,6 +82,11 @@ Use **+ Note** to paste or write a titled note. **Import files** copies one or m
 
 You can also place UTF-8 `.md` or `.txt` files directly in `~/.deskindex/notes/` and wait about three seconds or click **Reload**. Headings with one to three hash marks divide files into searchable sections. An optional `Keywords:` line adds search terms without cluttering the reading view. Use distinct headings in each file because favorites use the filename and heading as their key.
 
+To exclude a folder tree from file imports, put an empty file named
+`.no-import` in that folder. The app checks the resolved source path before
+reading files. This is a guard against accidental imports. It cannot stop
+manual copies, pasted text or access by other programs.
+
 ## Spreadsheet snapshots
 
 Select **Import files** for UTF-8 CSV, TSV or Excel workbooks. For Excel only,
@@ -100,8 +105,9 @@ Original spreadsheets are never modified or watched.
 
 1. A file watcher checks names, sizes and modification times. SQLite compares section fingerprints on refresh and replaces changed or deleted sections in one transaction. The spelling dictionary is rebuilt when sections change.
 2. A Porter-tokenized FTS5 table handles stems and prefixes. BM25 weights headings six times and keywords four times as heavily as body text.
-3. The engine tries direct matches, synonyms, spelling corrections and trigram substrings before broader matches. Quoted phrases bypass the expansion steps.
-4. A 160 ms typing delay limits repeated searches. The desktop view renders the top 60 sections.
+3. Broad matches consider headings, keywords and passage text. Simple English word forms help match variants such as `fold` and `folding`.
+4. The engine tries direct matches, synonyms, spelling corrections and trigram substrings before broader matches. Quoted phrases bypass the expansion steps.
+5. A 160 ms typing delay limits repeated searches. The desktop view renders the top 60 sections.
 
 The index and reading history live in local SQLite files under `~/.deskindex/`. The index includes a plaintext copy of indexed content. Reload after removing a document to refresh search results.
 

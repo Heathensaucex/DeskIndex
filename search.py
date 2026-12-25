@@ -62,7 +62,15 @@ def _split_markdown_sections(text: str, source_name: str) -> list[dict[str, str]
 
 
 
+def check_import_path(path):
+    """Keep explicitly excluded directory trees out of the library."""
+    resolved = path.resolve()
+    if any((parent / ".no-import").exists() for parent in resolved.parents):
+        raise ValueError("This folder is excluded from indexing.")
+
+
 def fingerprint(folder):
+    check_import_path(folder / 'index')
     return [(p.name, p.stat().st_mtime_ns, p.stat().st_size)
             for p in sorted(folder.iterdir()) if (p.suffix.lower() in {".md", ".txt"} or p.name.endswith(".rows.json"))
             and p.is_file() and not p.is_symlink()]
@@ -70,6 +78,18 @@ def fingerprint(folder):
 
 def words(text):
     return re.findall(r"[^\W_]+", text.casefold())
+
+
+def word_forms(token):
+    """Allow simple English inflections when grading broad FTS candidates."""
+    yield token
+    if token.isalpha():
+        for ending in ("ing", "ed", "s"):
+            if token.endswith(ending) and len(token) >= len(ending) + 4:
+                stem = token[:-len(ending)]
+                yield stem
+                if ending != "s":
+                    yield stem + "e"
 
 
 def passages(text, width=1400):
@@ -166,13 +186,20 @@ class Index:
                     body = row["passage"].casefold()
                     primary = title.split(" / ", 1)[0]
                     overlap = sum(t in body for t in keys)
-                    if tier == 4 and len(keys) > 1 and sum(
-                            any(v in title or v in body for v in (t, *self.synonyms.get(t, []), *learned.get(t, [])))
-                            for t in keys) < 2:
-                        continue
-                    rank = (tier, -sum(t in primary for t in keys),
-                            -overlap if evidence else 0, -int(query.casefold() in title),
-                            -sum(t in title for t in keys), row["score"])
+                    if tier == 4:
+                        # Count distinct concepts across metadata and the specific passage.
+                        fields = {form for token in words(title + " " + row["keywords"] + " " + body)
+                                  for form in word_forms(token)}
+                        hits = {t for t in keys if any(
+                            form in fields for value in (t, *self.synonyms.get(t, []), *learned.get(t, []))
+                            for form in word_forms(value))}
+                        if len(hits) < 2:
+                            continue
+                        rank = (tier, row["score"], -len(hits), -overlap)
+                    else:
+                        rank = (tier, -sum(t in primary for t in keys),
+                                -overlap if evidence else 0, -int(query.casefold() in title),
+                                -sum(t in title for t in keys), row["score"])
                     if identity not in candidates or rank < candidates[identity][0]:
                         candidates[identity] = (rank, row)
 
@@ -415,6 +442,8 @@ def spreadsheet(path):
 
 def import_file(path, folder):
     """Create one library snapshot. Never replace an existing import."""
+    check_import_path(path)
+    check_import_path(folder / path.name)
     suffix = path.suffix.lower()
     import os
     import tempfile
@@ -830,10 +859,16 @@ class EchoCore:
         candidates = []
         for number, row in enumerate(rows, 1):
             title = cls.terms(row["heading"])
+            metadata = cls.terms(row.get("keywords", ""))
             for unit in cls.units(row["content"], intent in ("Procedure", "Troubleshooting")):
                 tokens = cls.terms(unit)
-                direct = tokens & keys
-                hits = (tokens | title) & keys
+                forms = {form for token in tokens for form in word_forms(token)}
+                direct = {term for term in keys if forms.intersection(word_forms(term))}
+                hits = direct | (title & keys)
+                metadata_hits = (metadata & keys) - hits
+                if unit.casefold().startswith("category:"):
+                    continue
+                hits.update(metadata_hits)
                 inferred = {k for k in keys if set(aliases.get(k, [])) & (tokens | title)} - hits
                 hits.update(inferred)
                 if not hits or (required and not required.intersection(hits)):
@@ -848,7 +883,7 @@ class EchoCore:
                 if len(direct) > 1 and positions:
                     proximity = 2 * len(direct) / (positions[-1] - positions[0] + 1)
                 score = (3 * len(hits) + len(direct) + bonus + proximity
-                         - len(inferred) - min(1, len(ordered)/100))
+                         - len(inferred) - 2 * len(metadata_hits) - min(1, len(ordered)/100))
                 candidates.append((score, hits, number, unit))
 
         if not candidates:

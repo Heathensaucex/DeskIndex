@@ -378,6 +378,31 @@ class IndexTests(unittest.TestCase):
         self.assertIn("press switch", result)
         self.assertNotIn("check bulb", result)
 
+    def test_excluded_subtree(self):
+        from search import import_file
+        archive = self.folder.parent / "excluded"
+        nested = archive / "drafts"
+        nested.mkdir(parents=True)
+        (archive / ".no-import").touch()
+        note = nested / "example.md"
+        note.write_text("Fictional draft", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            import_file(note, self.folder)
+        with self.assertRaises(ValueError):
+            fingerprint(nested)
+        self.assertFalse((self.folder / note.name).exists())
+
+    def test_evidence_metadata_and_word_forms(self):
+        from search import EchoCore
+        index = Index(self.folder.parent / "examples.sqlite")
+        index.sync([dict(source="Notebook", heading="Paper models",
+                         keywords="craft design", content="Fold the corners inward."),
+                    dict(source="Journal", heading="Design", content="A sketch.")])
+        hits = index.search("craft folding method", evidence=True, pool=True)
+        self.assertEqual([row["source"] for row in hits], ["Notebook"])
+        self.assertIn("Fold the corners inward. [1]", EchoCore.answer("craft folding method", hits))
+        self.assertFalse(index.search("craft spacecraft"))
+
     def test_rank(self):
         self.assertEqual(self.titles("mint")[0], "Mint lemonade")
 

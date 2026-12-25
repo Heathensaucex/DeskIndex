@@ -1,4 +1,4 @@
-"""DeskIndex desktop search. All user data stays in the home directory."""
+"""DeskIndex desktop search for independent local libraries."""
 from contextlib import closing
 import re
 import threading
@@ -565,7 +565,7 @@ class DeskIndex:
             self.records = records
             self.snapshot = snapshot
             self.render()
-        except (UnicodeError, OSError, sqlite3.Error):
+        except (ValueError, OSError, sqlite3.Error):
             self.status.configure(text="Refresh failed. Check files and UTF-8 encoding.")
 
     def delay(self, *_):
