@@ -131,10 +131,22 @@ class IndexTests(unittest.TestCase):
             self.assertIn('model_reasoning_effort="low"', args)
             Path(args[args.index("-o")+1]).write_text("Mint [1]", encoding="utf-8")
         with patch("shutil.which", return_value="codex"), patch("subprocess.run", side_effect=simulate) as run:
-            self.assertIn("No supporting", online_answer("Mint?", []))
-            run.assert_not_called()
+            self.assertEqual(online_answer("Mint?", []), "Mint [1]")
+            self.assertIn("No library evidence matched", run.call_args.kwargs["input"].decode())
+            run.reset_mock()
             self.assertEqual(online_answer("Mint?", self.records), "Mint [1]")
             run.assert_called_once()
+
+    def test_multi_part_evidence(self):
+        from search import echo_options, echo_prompt, gather_evidence
+        question = "Compare mint and basil"
+        mint, basil = [{"content": name, "source": "Garden", "heading": name}
+                       for name in ("Mint", "Basil")]
+        rows = gather_evidence(question, lambda q: [basil] if q == "basil" else [mint, mint])
+        self.assertEqual(rows, [mint, basil])
+        self.assertIn('model_reasoning_effort="medium"', echo_options(question))
+        self.assertIn("Best estimate", echo_prompt(question, rows))
+        self.assertEqual(gather_evidence(question, lambda q: []), [])
 
     def test_background_tabs(self):
         import tkinter as tk

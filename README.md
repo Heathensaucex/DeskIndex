@@ -90,7 +90,14 @@ Closing a tab does not cancel a request already sent.
 **Ask Echo** or **Ctrl+Enter** immediately sends the question, source labels and
 matching excerpts to OpenAI through the signed-in Codex CLI. Install Codex on
 the command path and sign in with ChatGPT for online answers. Online Echo
-requests GPT-6.1 Terra with low reasoning effort. Ordinary search stays local.
+uses GPT-6.1 Terra with low effort for short questions and medium effort for
+longer, multi-part or analytical questions. Ordinary search stays local.
+
+Online Echo searches related parts of a question and can supplement matches
+with general knowledge. It also sends questions with no matches, in which case
+it displays a general guidance label. Web search stays disabled. Echo is asked
+to label estimates and cite documented claims. Check the displayed sources
+before relying on an answer.
 
 **Offline Echo** sends the same kind of request directly to a server you operate
 on 127.0.0.1 port 8080. It must implement POST /v1/chat/completions, accept the

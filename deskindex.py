@@ -13,9 +13,9 @@ import subprocess
 import sys
 
 if __package__:
-    from .search import Documents, Index, fingerprint, group_topics, import_file, library_root, local_answer, online_answer
+    from .search import Documents, Index, fingerprint, gather_evidence, group_topics, import_file, library_root, local_answer, online_answer
 else:
-    from search import Documents, Index, fingerprint, group_topics, import_file, library_root, local_answer, online_answer
+    from search import Documents, Index, fingerprint, gather_evidence, group_topics, import_file, library_root, local_answer, online_answer
 
 
 def choose_files(parent, folder):
@@ -226,12 +226,14 @@ def answer_in_tab(box, question, rows, provider, offline):
     box.insert("end", question + "\n\n", "title")
     box.mark_set("reply", "end-1c")
     box.mark_gravity("reply", "left")
-    box.insert("end", "Asking Echo...\n\n" if rows else "No supporting passages found.")
+    box.insert("end", "Asking Echo...\n\n" if rows or not offline else "No supporting passages found.")
+    if not rows and not offline:
+        box.insert("end", "No library matches. General guidance only.", "meta")
     for n, row in enumerate(rows, 1):
         box.insert("end", f'[{n}] {row["heading"]} / {row["source"]}\n', "meta")
         box.insert("end", row["content"] + "\n\n")
     box.configure(state="disabled")
-    if not rows:
+    if offline and not rows:
         return
     replies = SimpleQueue()
 
@@ -406,7 +408,10 @@ class DeskIndex:
         page = self.results.open(key)
         if not page.get("asked"):
             page["asked"] = True
-            answer_in_tab(page["box"], question, self.index.search(question, 5, evidence=True),
+            def lookup(text):
+                return self.index.search(text, 5, evidence=True)
+            rows = lookup(question) if offline else gather_evidence(question, lookup, 5)
+            answer_in_tab(page["box"], question, rows,
                           local_answer if offline else online_answer, offline)
 
     def row(self):
