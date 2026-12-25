@@ -1,6 +1,42 @@
 # DeskIndex
 
-A local desktop search engine for notes and spreadsheets. Type a few letters to search across files, star useful sections, or revisit entries you clicked in Recent. Search runs offline with Python's standard library.
+**Working alpha** | Lightweight offline desktop search
+
+When the answer you need could be in a note, a spreadsheet or a longer guide,
+finding the right file can take more time than finding the answer itself.
+
+DeskIndex lets you bring those sources into personal libraries and search them
+entirely offline. Results take you to a specific section or spreadsheet row.
+Echo, the optional AI assistant, can use a local model or send a question and
+matching excerpts to an online model.
+
+## What I'm working on
+
+My next feature is **personalized search ranking**. The idea is to let you mark
+a result as helpful for the words you used to find it. For example, if you
+search for `bike` and choose a tire repair guide, DeskIndex could move that
+guide higher the next time you search for `bike`, while leaving results for
+`weekend trips` alone.
+
+I plan to keep that feedback local to each library so the ranking can adapt to
+your vocabulary and routines. In the current alpha, stars save favorites and
+have no effect on search order.
+
+## Design goals
+
+I want DeskIndex to run well on modest computers and virtual desktops. My
+rule of thumb is to look for ways to make the software more efficient before
+asking anyone to upgrade their hardware.
+
+Formal benchmarks and enterprise security controls are still on the roadmap.
+I plan to measure startup time, search latency and memory use as libraries grow.
+For now, the local index stores searchable text in plaintext. See
+[how the engine works](#how-the-engine-works) and [what Echo sends](#search-tabs-and-echo)
+before choosing what to import.
+
+Projects like LocalSeek inspired me to build DeskIndex from scratch with
+Python, Tkinter and SQLite FTS5. I'm using AI-assisted development to learn
+software engineering as I build and test the app.
 
 ## Try it
 
