@@ -13,9 +13,9 @@ import subprocess
 import sys
 
 if __package__:
-    from .search import Documents, Index, Relevance, fingerprint, group_topics, import_file, library_root, local_answer, online_answer
+    from .search import Documents, EchoCore, Index, Relevance, fingerprint, group_topics, import_file, library_root, local_answer, online_answer
 else:
-    from search import Documents, Index, Relevance, fingerprint, group_topics, import_file, library_root, local_answer, online_answer
+    from search import Documents, EchoCore, Index, Relevance, fingerprint, group_topics, import_file, library_root, local_answer, online_answer
 
 
 def choose_files(parent, folder):
@@ -307,6 +307,14 @@ class SearchTabs:
         self.open(keys[keys.index(key)-1])
 
 
+def echo_provider(offline, model, online):
+    if not offline:
+        return "Echo", online
+    if model:
+        return "Local model", local_answer
+    return "Echo Core", EchoCore.answer
+
+
 def answer_in_tab(box, question, rows, provider, offline):
     from queue import SimpleQueue
 
@@ -329,8 +337,12 @@ def answer_in_tab(box, question, rows, provider, offline):
         try:
             replies.put(provider(question, rows))
         except Exception:
-            replies.put("Local model unavailable. Check your server." if offline else
-                        "Online Echo unavailable. Check Codex sign-in or try Offline Echo.")
+            if provider == EchoCore.answer:
+                replies.put("Echo Core could not extract an answer. Read the passages below.")
+            elif offline:
+                replies.put("Local model unavailable. Try Offline Echo for server-free answers.")
+            else:
+                replies.put("Online Echo unavailable. Check Codex sign-in or try Offline Echo.")
 
     def poll():
         if replies.empty():
@@ -390,6 +402,7 @@ class DeskIndex:
         actions = self.row()
         self.button(actions, "+ Note", self.compose)
         self.button(actions, "Import files", self.import_files)
+        self.button(actions, "Local model", lambda: self.ask(offline=True, model=True), "right")
         self.button(actions, "Offline Echo", lambda: self.ask(offline=True), "right")
         self.button(actions, "Ask Echo", self.ask, "right")
         entry.bind("<Control-Return>", lambda event: self.ask())
@@ -489,20 +502,20 @@ class DeskIndex:
         question = self.query.get().strip()
         self.results.open(("Search", question) if question else None)
 
-    def ask(self, *, offline=False):
+    def ask(self, *, offline=False, model=False):
         question = self.query.get().strip()
         if not question:
             self.status.configure(text="Enter a question first.")
             return
-        key = ("Offline" if offline else "Echo", question)
+        mode, provider = echo_provider(offline, model, online_answer)
+        key = (mode, question)
         page = self.results.open(key)
         if not page.get("asked"):
             page["asked"] = True
             def lookup(text):
                 return self.index.search(text, 20, evidence=True, pool=True)
             rows = self.learning.evidence(question, lookup, offline=offline)
-            answer_in_tab(page["box"], question, rows,
-                          local_answer if offline else online_answer, offline)
+            answer_in_tab(page["box"], question, rows, provider, offline)
 
     def row(self):
         frame = tk.Frame(self.root, bg=BG)

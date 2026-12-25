@@ -592,7 +592,7 @@ class Relevance:
 
     def evidence(self, question, lookup, limit=5, *, offline=False, scoped=False):
         """Rank matching passages before trimming the context sent to either model."""
-        pool = lookup(question) if offline else gather_evidence(question, lookup, 40)
+        pool = gather_evidence(question, lookup, 40)
         selected = []
         seen = set()
         counts = {}
@@ -606,3 +606,104 @@ class Relevance:
             if len(selected) == limit:
                 break
         return selected
+
+
+class EchoCore:
+    """Extract evidence locally. All answer providers accept (question, rows)."""
+
+    filler = STOPWORDS | set("when where why which who much many long make explain compare list steps "
+                             "show give describe way should best difference between versus vs".split())
+
+    @staticmethod
+    def intent(question):
+        for name, pattern in (
+            ("Comparison", r"compare|difference|versus|vs"),
+            ("Quantity", r"how (?:many|much|long|often)|price|cost|quantity"),
+            ("Troubleshooting", r"why|error|fails?|broken|troubleshoot|unable"),
+            ("Procedure", r"how|steps|procedure"),
+            ("Location", r"where|location"),
+        ):
+            if re.search(r"\b(?:" + pattern + r")\b", question, re.I):
+                return name
+        return "Lookup"
+
+    @classmethod
+    def terms(cls, text):
+        aliases = {"bike": "bicycle", "bikes": "bicycle", "bicycles": "bicycle"}
+        return {aliases.get(word, word) for word in words(text) if word not in cls.filler}
+
+    @staticmethod
+    def units(text, procedure):
+        # Keep ordered instructions together so the reader sees prerequisites.
+        steps = []
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or re.match(r"(?i)^(keywords|image):", line):
+                continue
+            if procedure and re.match(r"^(?:\d+[.)]|[-*])\s+", line):
+                steps.append(line)
+                continue
+            if steps:
+                yield "\n".join(steps)
+                steps = []
+            if procedure and len(line) <= 500:
+                yield line
+                continue
+            yield from re.split(r"(?<=[.!?])\s+(?=[A-Z])", line)
+        if steps:
+            yield "\n".join(steps)
+
+    @classmethod
+    def answer(cls, question, rows):
+        intent = cls.intent(question)
+        keys = cls.terms(question)
+        if not keys:
+            return "Include a topic or a specific item in your question."
+        required = {k for k in keys if any(c.isdigit() for c in k)}
+        cue = {
+            "Quantity": r"\d",
+            "Procedure": r"^\d+[.)]|^(?:open|select|press|click|use|first|add|turn)\b",
+            "Troubleshooting": r"\b(?:because|check|verify|restart|caused|if|try)\b",
+            "Location": r"\b(?:under|inside|located|in|at)\b",
+        }.get(intent)
+        candidates = []
+        for number, row in enumerate(rows, 1):
+            title = cls.terms(row["heading"])
+            for unit in cls.units(row["content"], intent in ("Procedure", "Troubleshooting")):
+                tokens = cls.terms(unit)
+                direct = tokens & keys
+                hits = (tokens | title) & keys
+                if not hits or (required and not required.intersection(hits)):
+                    continue
+                bonus = 3 if cue and re.search(cue, unit, re.I) else 0
+                if intent == "Quantity" and not bonus:
+                    continue
+                score = 3 * len(hits) + len(direct) + bonus
+                candidates.append((score, hits, number, unit))
+
+        if not candidates:
+            return "Echo Core found no direct match. Try a specific term from the source."
+        covered = set()
+        selected = []
+        sources = set()
+        while candidates and len(selected) < 3:
+            best = max(candidates, key=lambda c: c[0] + 5 * len(c[1] - covered)
+                       + int(c[2] not in sources))
+            score, hits, number, unit = best
+            if selected and not hits - covered and (number in sources or score < selected[0][0] - 2):
+                break
+            selected.append(best)
+            covered.update(hits)
+            sources.add(number)
+            candidates = [c for c in candidates if c[3].casefold() != unit.casefold()
+                          and (c[2] not in sources or c[1] - covered)]
+
+        label = "Echo Core | " + intent + f" | Matched {len(covered)}/{len(keys)} search terms"
+        lines = [label]
+        if len(covered) < len(keys):
+            lines.append("Partial match. Check the sources for: " + ", ".join(sorted(keys - covered)))
+        for _, _, number, unit in selected:
+            lines.append(f"{unit} [{number}]")
+        if len(sources) > 1:
+            lines.append("Compare the cited passages for differences in scope or exceptions.")
+        return "\n\n".join(lines)

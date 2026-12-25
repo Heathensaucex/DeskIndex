@@ -7,8 +7,8 @@ finding the right file can take more time than finding the answer itself.
 
 DeskIndex lets you bring those sources into personal libraries and search them
 entirely offline. Results take you to a specific section or spreadsheet row.
-Echo, the optional AI assistant, can use a local model or send a question and
-matching excerpts to an online model.
+Echo Core can extract answers directly from your library. Local and online
+language models are optional.
 
 ## Personalized results
 
@@ -24,7 +24,7 @@ A result can move up at most seven places among matches. Stars still save favori
 Related searches get up to half the boost of an exact repeat. For example,
 feedback on `bike tire repair` can help with `repair bicycle tire`. The app
 compares important words, ignoring order and common filler words. Different
-numbers or negations block transfer. Both Echo modes apply these preferences
+numbers or negations block transfer. All Echo modes apply these preferences
 when choosing matching passages. Open answers stay unchanged.
 
 Each library keeps totals in `relevance.sqlite`, keyed by hashes of the query,
@@ -145,13 +145,21 @@ it displays a general guidance label. Web search stays disabled. Echo is asked
 to label estimates and cite documented claims. Check the displayed sources
 before relying on an answer.
 
-**Offline Echo** sends the same kind of request directly to a server you operate
-on 127.0.0.1 port 8080. It must implement POST /v1/chat/completions, accept the
-model alias `local` and run without authentication. No model is bundled.
-Use a trusted local server that does not forward prompts. Neither mode switches
-automatically to the other.
+**Offline Echo** runs Echo Core, a built-in Python engine that needs no model,
+server or internet connection. Try `How do I make mint lemonade?` in the sample
+library. It identifies the question type, scores sentences and groups numbered
+steps. It quotes up to three excerpts with numbered references. The matched term
+count measures word coverage, not the probability that an answer is correct.
+Read the original passages below the answer to check context and exceptions.
 
-The local mode requests bracketed citations and flags missing or out-of-range references. Check the passages for accuracy. A valid number alone cannot establish support.
+**Local model** sends a question and passages to a server you operate on
+127.0.0.1 port 8080. It must implement POST /v1/chat/completions, accept the
+model alias `local` and run without authentication. Use a trusted server that
+does not forward prompts. No mode automatically switches to another.
+
+Each answer provider accepts a question and a list of ranked passages and
+returns text. The desktop app selects the provider in `echo_provider`, so the
+same library and ranking can be used with different answer engines.
 
 ## Tests
 

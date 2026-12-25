@@ -270,6 +270,34 @@ class IndexTests(unittest.TestCase):
         app.submit()
         self.assertEqual(cards[2]["row"]["heading"], winner)
 
+    def test_core_without_models(self):
+        from deskindex import echo_provider
+        from search import EchoCore
+        name, answer = echo_provider(True, False, None)
+        self.assertEqual(name, "Echo Core")
+        with patch("subprocess.run") as process, patch("http.client.HTTPConnection") as server:
+            reply = answer("How do I make mint lemonade?", self.records)
+            self.assertIn("combine the juice", reply)
+            self.assertIn("[4]", reply)
+            self.assertIn("no direct match", answer("Volcano?", self.records))
+            process.assert_not_called()
+            server.assert_not_called()
+        rows = [dict(heading="Water pump", content="1. Disconnect power.\n2. Remove the cover.")]
+        self.assertIn("1. Disconnect power.\n2. Remove the cover. [1]",
+                      EchoCore.answer("How do I service the water pump?", rows))
+
+    def test_core_scope_and_coverage(self):
+        from search import EchoCore
+        rows = [dict(heading="Garden", content="Plot 8 has ten herbs. Plot 9 has six herbs.")]
+        self.assertNotIn("ten herbs", EchoCore.answer("Plot 9 herbs?", rows))
+        self.assertIn("no direct match", EchoCore.answer("Plot 2 herbs?", rows))
+        rows = [dict(heading="Mint", content="Price: 12"), dict(heading="Basil", content="Price: 15")]
+        result = EchoCore.answer("Compare mint versus basil", rows)
+        self.assertIn("Price: 12 [1]", result)
+        self.assertIn("Price: 15 [2]", result)
+        self.assertIn("Partial match", EchoCore.answer("Mint yield?", rows))
+        self.assertIn("Quantity", EchoCore.answer("How much is mint?", rows))
+
     def test_rank(self):
         self.assertEqual(self.titles("mint")[0], "Mint lemonade")
 
