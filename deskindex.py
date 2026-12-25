@@ -737,7 +737,8 @@ class DeskIndex:
             start = int(box.index("end-1c").split(".")[0])
             box.insert("end", "★  " if star else "☆  ", "star")
             bounds = self.cards.heading(row, key[1], "title", "meta")
-            box.insert("end", key[0]+"\n", "meta")
+            label = " / Related wording" if row.get("match_type") == "semantic" else ""
+            box.insert("end", key[0]+label+"\n", "meta")
             body = box.index("end-1c")
             box.insert("end", row["content"]+"\n\n")
             for term in re.findall(r"\w{3,}", query)[:3]:

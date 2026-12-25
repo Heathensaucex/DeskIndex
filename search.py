@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from typing import TypedDict
 import hashlib
 import json
+import math
 import difflib
 from pathlib import Path
 import re
@@ -106,6 +107,93 @@ def passages(text, width=1400):
         yield text
 
 
+# These words carry little topic information in a local co-occurrence model.
+SEMANTIC_STOP = STOPWORDS | set(
+    "also after before then from into more most only some than there these those "
+    "through use used using will with your guide notes section".split()
+)
+
+
+def semantic_terms(text):
+    return [word for word in words(text)
+            if word.isalpha() and 3 <= len(word) <= 32 and word not in SEMANTIC_STOP]
+
+
+class SemanticIndex:
+    """Sparse, library-local word vectors based on shared passage contexts."""
+
+    VERSION = 1
+    MAX_TERMS = 20
+    MAX_FEATURES = 24
+
+    @classmethod
+    def rebuild(cls, db):
+        from collections import Counter
+        from itertools import groupby
+
+        db.execute("DELETE FROM semantic_vectors")
+        db.execute("DROP TABLE IF EXISTS temp.semantic_docs")
+        db.execute("CREATE TEMP TABLE semantic_docs(doc INTEGER, term TEXT, PRIMARY KEY(doc,term))")
+        db.execute("CREATE INDEX temp.semantic_doc_terms ON semantic_docs(term,doc)")
+        count = 0
+        for doc, heading, keywords, content in db.execute("SELECT id,heading,keywords,content FROM docs"):
+            # Heading and keyword terms get extra weight when choosing a bounded context.
+            scores = Counter(semantic_terms(content))
+            scores.update(semantic_terms(heading) * 3)
+            scores.update(semantic_terms(keywords) * 2)
+            terms = sorted(scores, key=lambda term: (-scores[term], term))[:cls.MAX_TERMS]
+            if terms:
+                count += 1
+                db.executemany("INSERT INTO semantic_docs VALUES(?,?)", ((doc, term) for term in terms))
+
+        if count >= 3:
+            db.execute("CREATE TEMP TABLE semantic_frequency AS "
+                       "SELECT term,count(*) AS n FROM semantic_docs GROUP BY term")
+            db.execute("CREATE UNIQUE INDEX temp.semantic_frequency_key ON semantic_frequency(term)")
+            # Ignore ubiquitous context words and pairs observed in only one section.
+            pairs = db.execute("""
+                SELECT a.term,b.term,count(*) AS joint,fa.n,fb.n
+                FROM semantic_docs a JOIN semantic_docs b ON a.doc=b.doc AND a.term!=b.term
+                JOIN semantic_frequency fa ON fa.term=a.term
+                JOIN semantic_frequency fb ON fb.term=b.term
+                WHERE fa.n>=2 AND fb.n>=2 AND fb.n<=?
+                GROUP BY a.term,b.term HAVING count(*)>=2
+                ORDER BY a.term,b.term
+            """, (max(3, int(count * 0.65)),))
+            for term, group in groupby(pairs, key=lambda row: row[0]):
+                features = []
+                for _, feature, joint, term_count, feature_count in group:
+                    weight = math.log(joint * count / (term_count * feature_count))
+                    if weight > 0:
+                        features.append((feature, weight))
+                features.sort(key=lambda item: (-item[1], item[0]))
+                features = features[:cls.MAX_FEATURES]
+                norm = math.sqrt(sum(weight * weight for _, weight in features))
+                if norm:
+                    db.executemany("INSERT INTO semantic_vectors VALUES(?,?,?)",
+                                   ((term, feature, weight / norm) for feature, weight in features))
+            db.execute("DROP TABLE temp.semantic_frequency")
+        db.execute("DROP TABLE temp.semantic_docs")
+        db.execute("INSERT OR REPLACE INTO semantic_version VALUES(1,?)", (cls.VERSION,))
+
+    @staticmethod
+    def related_terms(db, keys):
+        """Find words with similar context vectors using cosine similarity."""
+        related_terms = {}
+        for key in keys:
+            rows = db.execute("""
+                SELECT b.term,sum(a.weight*b.weight) AS similarity
+                FROM semantic_vectors a JOIN semantic_vectors b ON a.feature=b.feature
+                WHERE a.term=? AND b.term!=?
+                GROUP BY b.term HAVING count(*)>=2 AND similarity>=0.42
+                ORDER BY similarity DESC,b.term LIMIT 4
+            """, (key, key))
+            for term, similarity in rows:
+                if term not in keys:
+                    related_terms[term] = max(related_terms.get(term, 0), similarity)
+        return related_terms
+
+
 class Index:
     """One local SQLite file per collection. Call sync with a complete snapshot."""
 
@@ -124,6 +212,10 @@ class Index:
                 CREATE VIRTUAL TABLE IF NOT EXISTS partial USING fts5(
                     doc UNINDEXED, source, heading, keywords, passage, tokenize='trigram');
                 CREATE TABLE IF NOT EXISTS spellings(word TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS semantic_vectors(
+                    term TEXT, feature TEXT, weight REAL, PRIMARY KEY(term,feature));
+                CREATE INDEX IF NOT EXISTS semantic_feature ON semantic_vectors(feature,term);
+                CREATE TABLE IF NOT EXISTS semantic_version(id INTEGER PRIMARY KEY, version INTEGER);
             """)
 
     def sync(self, records):
@@ -154,6 +246,9 @@ class Index:
                 vocabulary = {word for row in db.execute("SELECT heading, keywords, content FROM docs")
                               for field in row for word in words(field) if 5 <= len(word) <= 40}
                 db.executemany("INSERT INTO spellings VALUES(?)", ((w,) for w in vocabulary))
+            version = db.execute("SELECT version FROM semantic_version WHERE id=1").fetchone()
+            if added or previous or not version or version[0] != SemanticIndex.VERSION:
+                SemanticIndex.rebuild(db)
             return added, len(previous)
 
     def search(self, query, limit=30, *, evidence=False, source=None, pool=False):
@@ -227,11 +322,43 @@ class Index:
                 if len(keys)>1:
                     collect("terms", " OR ".join(expanded), 4)
 
+            # Fuse lexical and semantic rankings. Exact phrase searches never expand.
+            related_terms = {} if phrases else SemanticIndex.related_terms(db, keys)
+            semantic_scores = {}
+            if related_terms:
+                expression = " OR ".join(quoted(term) for term in related_terms)
+                sql = ("SELECT doc,source,heading,keywords,passage,"
+                       "bm25(terms,0,2,7,4,1) AS score FROM terms WHERE terms MATCH ?"
+                       + where + " ORDER BY score LIMIT ?")
+                for row in db.execute(sql, (expression, *args, max(80, limit * 3))):
+                    identity = (row["doc"], row["passage"]) if evidence else row["doc"]
+                    tokens = set(semantic_terms(row["heading"] + " " + row["keywords"] + " " + row["passage"]))
+                    similarity = max((related_terms[t] for t in tokens if t in related_terms), default=0)
+                    if not similarity:
+                        continue
+                    if identity not in candidates:
+                        candidates[identity] = ((5, row["score"]), row)
+                    semantic_scores[identity] = max(semantic_scores.get(identity, 0), similarity)
+
+            ranked = sorted(candidates.items(), key=lambda item: item[1][0])
+            lexical_order = {key: n for n, (key, (rank, _)) in enumerate(ranked, 1) if rank[0] < 5}
+            semantic_order = {key: n for n, (key, _) in enumerate(
+                sorted(semantic_scores.items(), key=lambda item: -item[1]), 1)}
+
+            def fusion(item):
+                key, (rank, _) = item
+                lexical = 1 / (60 + lexical_order[key]) if key in lexical_order else 0
+                semantic = 0.5 / (60 + semantic_order[key]) if key in semantic_order else 0
+                # Keep direct matches first, then combine the two rankings.
+                return (rank[0] != 0, -(lexical + semantic), rank)
+
+            ranked.sort(key=fusion)
+
             results = []
             counts = {}
             seen = set()
             identities = {}
-            for rank, row in sorted(candidates.values(), key=lambda pair: pair[0]):
+            for identity, (rank, row) in ranked:
                 name = row["source"]
                 text = row["passage"]
                 if evidence and pool:
@@ -247,7 +374,11 @@ class Index:
                 else:
                     text = db.execute("SELECT content FROM docs WHERE id=?", (row["doc"],)).fetchone()[0]
                 results.append(dict(source=name, heading=row["heading"], keywords=row["keywords"],
-                                    content=text, snippet=row["passage"], rank=rank))
+                                    content=text, snippet=row["passage"], rank=fusion((identity, (rank, row)))))
+                if identity in semantic_scores:
+                    results[-1]["semantic_similarity"] = round(semantic_scores[identity], 3)
+                if rank[0] == 5:
+                    results[-1]["match_type"] = "semantic"
                 if pool and evidence:
                     results[-1]["result_id"] = identities[doc]
                 if len(results)>=limit:

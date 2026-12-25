@@ -168,6 +168,39 @@ class IndexTests(unittest.TestCase):
         self.assertIn("Best estimate", echo_prompt(question, rows))
         self.assertEqual(gather_evidence(question, lambda q: []), [])
 
+    def test_hybrid_search_learns_local_context(self):
+        index = Index(self.folder.parent / "hybrid.sqlite")
+        rows = []
+        for term in ("automobile", "car"):
+            for n in range(4):
+                rows.append(dict(source=f"{term} {n}", heading=term,
+                                 content="Engine highway fuel transmission."))
+        for n in range(8):
+            rows.append(dict(source=f"Garden {n}", heading="Garden",
+                             content="Seed compost soil watering."))
+        index.sync(rows)
+        hits = index.search("automobile", 20)
+        self.assertTrue(any(row["heading"] == "car" and row.get("semantic_similarity", 0) > 0
+                            for row in hits))
+        self.assertEqual(hits[0]["heading"], "automobile")
+        self.assertTrue(all(row["heading"] == "automobile" for row in index.search('"automobile"')))
+        scoped = index.search("automobile", 20, source="car 0")
+        self.assertEqual([row["source"] for row in scoped], ["car 0"])
+        index.sync([row for row in rows if row["heading"] != "car"])
+        self.assertFalse(any(row["heading"] == "car" for row in index.search("automobile", 20)))
+
+    def test_hybrid_index_migrates_on_unchanged_snapshot(self):
+        import sqlite3
+        from contextlib import closing
+        index = Index(self.folder.parent / "migration.sqlite")
+        index.sync(self.records)
+        with closing(sqlite3.connect(index.path)) as db, db:
+            db.execute("DELETE FROM semantic_version")
+            db.execute("DELETE FROM semantic_vectors")
+        self.assertEqual(index.sync(self.records), (0, 0))
+        with closing(sqlite3.connect(index.path)) as db:
+            self.assertEqual(db.execute("SELECT version FROM semantic_version").fetchone()[0], 1)
+
     def test_subquestion_coverage_survives_ranking(self):
         from search import Relevance, question_parts
         index = Index(self.folder.parent / "coverage.sqlite")

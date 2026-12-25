@@ -233,3 +233,22 @@ the remaining passage budget. For example, `Compare mint and basil` searches
 both plants. Quoted phrases remain exact searches, and ordinary phrases such
 as `grow mint and basil` stay together. Search coverage depends on the indexed
 wording, so check the cited passages for missing details.
+
+## Hybrid search
+
+The index combines SQLite keyword ranking with a local, corpus-trained
+semantic search. It learns word relationships from shared contexts across
+sections using positive pointwise mutual information (PPMI) and cosine
+similarity. A weighted reciprocal rank combines the candidate lists. Direct
+keyword matches remain first. Results found only through related wording are
+labeled **Related wording**.
+
+The model uses the current library only. It needs no downloads, API keys or
+network connection. Small libraries or topics with little repeated context
+may produce no semantic matches. This approach learns associations, so a
+related word can still be irrelevant. Quoted searches bypass semantic expansion.
+
+On the first refresh after an upgrade, the semantic tables are built from the
+existing index. When sections change, the local semantic model is rebuilt
+inside the same transaction. Large libraries can take longer to refresh.
+The SQLite index stores words and associations in plaintext.
