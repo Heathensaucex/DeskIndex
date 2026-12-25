@@ -63,6 +63,64 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(group_topics([]), {})
         self.assertNotIn("Garden", group_topics(rows[2:]))
 
+    def test_table_snapshot(self):
+        from search import import_file, group_topics
+        path = self.folder.parent / "seeds.csv"
+        path.write_text('Plant,Category,,Color,Color\n"Mint, wild",Herbs,0,Green,Blue\n', encoding="utf-8-sig")
+        snapshot = import_file(path, self.folder)
+        with self.assertRaises(FileExistsError):
+            import_file(path, self.folder)
+        path.unlink()
+        records = load_notes(self.folder)
+        row = group_topics(records)["Herbs"][0]
+        self.assertIn("Row 2", row["heading"])
+        self.assertIn("Plant: Mint, wild", row["content"])
+        self.assertIn("Column 3: 0", row["content"])
+        self.assertIn("Color (5): Blue", row["content"])
+        self.assertEqual(search_notes(records, "wild", self.folder)[0]["source"], "seeds.csv")
+        snapshot.unlink()
+        self.assertFalse(search_notes(load_notes(self.folder), "wild", self.folder))
+
+    def test_empty_and_invalid(self):
+        from search import import_file
+        import csv
+        path = self.folder.parent / "plants.tsv"
+        for text in ("Plant\tCount", 'Plant\tCount\nMint\t4\n"broken'):
+            path.write_text(text, encoding="utf-8")
+            with self.assertRaises((ValueError, csv.Error)):
+                import_file(path, self.folder)
+            self.assertEqual(list(self.folder.iterdir()), [self.file])
+        path.write_text("Plant\tCount\nMint\t4", encoding="utf-8")
+        import_file(path, self.folder)
+        self.assertIn("Count: 4", load_notes(self.folder)[-1]["content"])
+
+    def test_excel(self):
+        from search import import_file
+        try:
+            import openpyxl
+            import defusedxml
+        except ImportError:
+            self.skipTest("Optional Excel readers unavailable")
+        path = self.folder.parent / "garden.xlsx"
+        book = openpyxl.Workbook()
+        book.active.title = "Seeds"
+        book.active.append(["Plant", "Count"])
+        book.active.append(["Clover", "=2+3"])
+        second = book.create_sheet("Flowers")
+        second.append(["Plant"])
+        second.append([])
+        second.append(["Dahlia"])
+        book.create_sheet("Draft").sheet_state = "hidden"
+        book["Draft"].append(["Plant"])
+        book["Draft"].append(["Tulip"])
+        book.save(path)
+        book.close()
+        import_file(path, self.folder)
+        rows = [r for r in load_notes(self.folder) if r["source"] == path.name]
+        self.assertEqual(len(rows), 2)
+        self.assertIn("Count: =2+3", rows[0]["content"])
+        self.assertIn("Flowers / Row 3", rows[1]["heading"])
+
     def test_rank(self):
         self.assertEqual(self.titles("mint")[0], "Mint lemonade")
 

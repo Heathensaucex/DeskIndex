@@ -1,6 +1,6 @@
 # DeskIndex
 
-A local desktop search engine for Markdown and plain text. Type a few letters to search across files, star useful sections, or revisit entries you clicked in Recent. The app runs offline with Python's standard library.
+A local desktop search engine for notes and spreadsheets. Type a few letters to search across files, star useful sections, or revisit entries you clicked in Recent. Search runs offline with Python's standard library.
 
 ## Try it
 
@@ -26,6 +26,20 @@ Press **Ctrl+L** to select the search and **Esc** to clear it. Click a section t
 Use **+ Note** to paste or write a titled note. **Import files** copies one or more files into your personal folder, skipping existing filenames. Editing the original after import does not edit the copy.
 
 You can also place UTF-8 `.md` or `.txt` files directly in `~/.deskindex/notes/` and wait about three seconds or click **Reload**. Headings with one to three hash marks divide files into searchable sections. An optional `Keywords:` line adds search terms without cluttering the reading view. Use distinct headings in each file because favorites use the filename and heading as their key.
+
+## Spreadsheet snapshots
+
+Select **Import files** for UTF-8 CSV, TSV or Excel workbooks. For Excel only,
+install the optional readers with `python -m pip install openpyxl defusedxml`.
+Use modern .xlsx files. Export older workbooks as UTF-8 CSV first.
+
+Each visible sheet uses its first nonempty row as column names. All subsequent
+nonempty rows, including filtered or hidden rows, become searchable entries.
+Search by column or value and check the sheet and row in the heading.
+A Category column sets the browsing label. Formulas are indexed as text.
+Cell formatting, charts and images are omitted. The library stores a local
+.rows.json snapshot. Removing that snapshot removes the rows on refresh.
+Original spreadsheets are never modified or watched.
 
 ## How the engine works
 

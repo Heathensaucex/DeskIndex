@@ -64,7 +64,7 @@ def _split_markdown_sections(text: str, source_name: str) -> list[dict[str, str]
 
 def fingerprint(folder):
     return [(p.name, p.stat().st_mtime_ns, p.stat().st_size)
-            for p in sorted(folder.iterdir()) if p.suffix.lower() in {".md", ".txt"}
+            for p in sorted(folder.iterdir()) if (p.suffix.lower() in {".md", ".txt"} or p.name.endswith(".rows.json"))
             and p.is_file() and not p.is_symlink()]
 
 
@@ -245,6 +245,9 @@ class Document:
     @classmethod
     def read(cls, path, parser=_split_markdown_sections, errors="strict"):
         text = path.read_text(encoding="utf-8-sig", errors=errors)
+        if path.name.endswith(".rows.json"):
+            source = path.name.removesuffix(".rows.json")
+            return cls(source, tuple(json.loads(text)))
         return cls(path.name, tuple(parser(text, path.name)))
 
 
@@ -350,3 +353,85 @@ def group_topics(records):
     for key, entries in sorted(groups.items(), key=lambda pair: (-len(pair[1]), pair[0])):
         result.setdefault(entries[0][0], []).extend(row for _, row in entries)
     return result
+
+def table_sections(source, sheet, rows):
+    headers = None
+    for number, values in enumerate(rows, 1):
+        cells = ["" if value is None else " ".join(str(value).splitlines()).strip()
+                 for value in values]
+        if not any(cells):
+            continue
+        if headers is None:
+            headers = []
+            for i, cell in enumerate(cells, 1):
+                label = cell or f"Column {i}"
+                headers.append(f"{label} ({i})" if label in headers else label)
+            continue
+        fields = [(headers[i] if i < len(headers) else f"Column {i+1}", value)
+                  for i, value in enumerate(cells) if value]
+        title = f"{sheet} / Row {number} / {fields[0][1][:80]}"
+        yield Section(source=source, heading=title, keywords=sheet,
+                      content="\n".join(f"{key}: {value}" for key, value in fields))
+
+
+def spreadsheet(path):
+    if path.suffix.lower() == ".xlsx":
+        try:
+            import defusedxml
+            import openpyxl
+        except ImportError as error:
+            raise ValueError("Excel import requires openpyxl and defusedxml") from error
+        with path.open("rb") as stream, closing(openpyxl.load_workbook(
+                stream, read_only=True, keep_links=False, data_only=False)) as book:
+            for sheet in book.worksheets:
+                if sheet.sheet_state == "visible":
+                    sheet.reset_dimensions()
+                    yield from table_sections(path.name, sheet.title, sheet.values)
+    else:
+        import csv
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            sample = stream.read(8192)
+            stream.seek(0)
+            if "\x00" in sample:
+                raise ValueError("Expected UTF-8 text")
+            try:
+                delimiter = csv.Sniffer().sniff(sample, delimiters=",;\t").delimiter
+            except csv.Error:
+                delimiter = ","
+            if path.suffix.lower() == ".tsv":
+                delimiter = "\t"
+            yield from table_sections(path.name, path.stem, csv.reader(stream, delimiter=delimiter, strict=True))
+
+
+def import_file(path, folder):
+    """Create one library snapshot. Never replace an existing import."""
+    suffix = path.suffix.lower()
+    import os
+    import tempfile
+    table = suffix in {".xlsx", ".csv", ".tsv"}
+    if not table and suffix not in {".txt", ".md"}:
+        raise ValueError("Unsupported file type")
+    target = folder / (path.name + (".rows.json" if table else ""))
+    if target.exists():
+        raise FileExistsError(target)
+    with tempfile.TemporaryDirectory(dir=folder) as staging:
+        draft = Path(staging) / "snapshot"
+        with draft.open("w", encoding="utf-8") as output:
+            if table:
+                output.write("[")
+                count = 0
+                for row in spreadsheet(path):
+                    if count:
+                        output.write(",")
+                    output.write(json.dumps(row, ensure_ascii=False))
+                    count += 1
+                if not count:
+                    raise ValueError("No data rows after the header")
+                output.write("]")
+            else:
+                output.write(path.read_text(encoding="utf-8-sig"))
+        if os.name == "nt":
+            draft.rename(target)
+        else:
+            os.link(draft, target)
+    return target

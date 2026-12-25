@@ -13,9 +13,27 @@ import subprocess
 import sys
 
 if __package__:
-    from .search import Documents, Index, fingerprint, group_topics, library_root, local_answer
+    from .search import Documents, Index, fingerprint, group_topics, import_file, library_root, local_answer
 else:
-    from search import Documents, Index, fingerprint, group_topics, library_root, local_answer
+    from search import Documents, Index, fingerprint, group_topics, import_file, library_root, local_answer
+
+
+def choose_files(parent, folder):
+    paths = filedialog.askopenfilenames(parent=parent, filetypes=[
+        ("Notes and tables", "*.md *.txt *.csv *.tsv *.xlsx"),
+        ("Spreadsheets", "*.csv *.tsv *.xlsx"), ("Notes", "*.md *.txt")])
+    errors = []
+    for name in paths:
+        path = Path(name)
+        try:
+            import_file(path, folder)
+        except FileExistsError:
+            errors.append(f"{path.name} - already imported")
+        except Exception as error:
+            errors.append(f"{path.name} - {error}")
+    if errors:
+        messagebox.showwarning("Skipped files", "\n".join(errors), parent=parent)
+    return len(paths) - len(errors)
 
 
 def library_menu(parent, home, active):
@@ -235,24 +253,10 @@ class DeskIndex:
         self.button(window, "Save and index", save)
 
     def import_files(self):
-        paths = filedialog.askopenfilenames(filetypes=[("Markdown and text", "*.md *.txt")])
-        skipped = []
-        for name in paths:
-            path = Path(name)
-            if path.suffix.lower() not in (".md", ".txt"):
-                skipped.append(path.name)
-                continue
-            try:
-                text = path.read_text(encoding="utf-8-sig")
-                with (self.folder / path.name).open("x", encoding="utf-8") as target:
-                    target.write(text)
-            except (OSError, UnicodeError):
-                skipped.append(path.name)
-        self.filter = "All"
-        self.query.set("")
-        self.reload()
-        if skipped:
-            messagebox.showwarning("Already present or unreadable", "\n".join(skipped))
+        if choose_files(self.root, self.folder):
+            self.filter = "All"
+            self.query.set("")
+            self.reload()
 
     def watch(self):
         try:
