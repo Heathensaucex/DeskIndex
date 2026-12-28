@@ -10,6 +10,20 @@ entirely offline. Results take you to a specific section or spreadsheet row.
 Echo Core can extract answers directly from your library. Local and online
 language models are optional.
 
+## Import a folder
+
+Choose **Import folder** to scan subfolders for Markdown, text, CSV, TSV
+and XLSX files. Each filename must be unique. The scan skips excluded
+folders and reports collisions or unreadable documents.
+
+Use **Suggest with ChatGPT** for optional classification. Review the outgoing
+text first. Large selections use multiple requests of up to 40 sections
+each. **Next check** visits flagged sections, including repeated content
+and conflicting headings. **Approve section** clears one check. **Skip /
+keep file** changes the selection for an entire file. **Save ready files**
+imports complete documents and leaves unresolved files in the window.
+Closing the window discards pending decisions. Rescan to review them again.
+
 ## Organize a document
 
 Choose **Organize** to review a Markdown or plain text file section by

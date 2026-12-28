@@ -114,6 +114,41 @@ def show_coverage(parent, report):
     box.configure(state="disabled")
 
 
+def import_folder(parent, folder, refresh, existing, find_client=None, *, read_special=None, save_special=None):
+    from collections import defaultdict
+    name = filedialog.askdirectory(parent=parent, title="Choose a folder including its subfolders")
+    if not name:
+        return
+    paths, rows, issues = search.scan_folder(Path(name), folder, read_special)
+    if issues:
+        show_coverage(parent, "Skipped during folder scan\n\n" + "\n".join(issues))
+    if not rows:
+        if not issues:
+            messagebox.showinfo("Folder import", "No supported documents found.", parent=parent)
+        return
+
+    def save(selected):
+        grouped = defaultdict(list)
+        for row in selected:
+            grouped[row["source"]].append(row)
+        warnings = []
+        saved = set()
+        for source, sections in grouped.items():
+            try:
+                if not save_special or not save_special(source, sections):
+                    warnings.extend(search.save_organized(folder, paths[source], sections))
+                saved.add(source)
+            except Exception as error:
+                warnings.append(f"{source} - {error}")
+        if saved:
+            refresh()
+        if warnings:
+            show_coverage(parent, "Import warnings\n\n" + "\n".join(warnings))
+        return saved
+
+    review_sections(parent, rows, save, existing, find_client, batch=True)
+
+
 def organize_file(parent, folder, refresh, existing, find_client=None):
     name = filedialog.askopenfilename(parent=parent, filetypes=[("Document", "*.md *.txt")])
     if not name:
@@ -139,20 +174,29 @@ def organize_file(parent, folder, refresh, existing, find_client=None):
     review_sections(parent, rows, save, existing, find_client)
 
 
-def review_sections(parent, rows, save, existing=(), find_client=None, *, protected=False):
+def review_sections(parent, rows, save, existing=(), find_client=None, *, protected=False, batch=False):
     """Online classification is optional. Only the original local text can be saved."""
     from queue import SimpleQueue
     from tkinter import ttk
 
     window = tk.Toplevel(parent)
-    window.title("Organize • " + rows[0]["source"])
+    window.title("Folder import" if batch else "Organize • " + rows[0]["source"])
     window.geometry(f"{min(860, window.winfo_screenwidth()-40)}x{min(600, window.winfo_screenheight()-100)}")
     window.configure(bg=BG, padx=14, pady=12)
-    known = {row["content"].strip() for row in existing}
+    def body_key(row):
+        return re.sub(r"(?im)^keywords:.*$", "", row["content"]).strip()
+    known = {body_key(row) for row in existing}
+    titles = {row["heading"].casefold() for row in existing}
     for row in rows:
-        if row["content"].strip() in known:
-            row["review"] = "Identical body already in library or earlier in this file. Check the heading."
-        known.add(row["content"].strip())
+        title = row["heading"].casefold()
+        if body_key(row) in known:
+            row["review"] = "Identical body already in library or batch. " + row.get("review", "")
+        elif batch and title in titles:
+            row["review"] = "Same heading with different text. " + row.get("review", "")
+        known.add(body_key(row))
+        titles.add(title)
+        if batch and not row.get("kind") and not search.file_topic(row["source"]) and row["heading"] == row["source"]:
+            row["uncertain"] = "No descriptive title. Check the topic or request suggestions."
         row.setdefault("kind", "Reference")
         row.setdefault("priority", "Normal")
         explicit = re.search(r"(?im)^category:[ \t]*([^\r\n]{1,64})", row["content"])
@@ -185,6 +229,11 @@ def review_sections(parent, rows, save, existing=(), find_client=None, *, protec
     body.pack(fill="both", expand=True)
     current = 0
     skipped = set()
+    approved = set()
+
+    def pending():
+        return [i for i, r in enumerate(rows) if i not in skipped and i not in approved
+                and (r.get("review") or r.get("uncertain"))]
 
     def remember():
         for key, field in zip(("category", "kind", "priority"), controls):
@@ -194,20 +243,28 @@ def review_sections(parent, rows, save, existing=(), find_client=None, *, protec
         row = rows[current]
         for key, field in zip(("category", "kind", "priority"), controls):
             field.set(row[key])
-        hint.configure(text=row.get("review") or "Original text • read only")
+        hint.configure(text=row.get("review") or row.get("uncertain") or "Original text • read only")
         body.configure(state="normal")
         body.delete("1.0", "end")
-        body.insert("end", row["heading"] + "\n\n" + row["content"])
+        body.insert("end", row["source"] + "\n" + row["heading"] + "\n\n" + row["content"])
+        body.yview_moveto(0)
         body.configure(state="disabled")
 
     def redraw():
         listing.delete(0, "end")
+        checks = set(pending())
         for i, row in enumerate(rows):
-            marker = "Skip" if i in skipped else "Check" if row.get("review") else "Keep"
-            listing.insert("end", f"{marker}  •  {row['heading']}")
+            marker = "Skip" if i in skipped else "Check" if i in checks else "Keep"
+            title = row["source"] + " / " + row["heading"] if batch else row["heading"]
+            listing.insert("end", f"{marker}  •  {title}")
         listing.selection_set(current)
         listing.see(current)
         status.set(f"{len(rows)-len(skipped)} of {len(rows)} selected. Check flagged sections before saving.")
+        if batch:
+            held = {rows[i]["source"] for i in checks | skipped}
+            sources = {r["source"] for r in rows}
+            status.set(f"{len(sources)} files   •   {len(sources-held)} ready   •   {len(checks)} sections to check. "
+                       "Flagged files stay here until approved.")
         display()
 
     def select(event):
@@ -219,13 +276,31 @@ def review_sections(parent, rows, save, existing=(), find_client=None, *, protec
 
     def toggle():
         remember()
-        skipped.symmetric_difference_update({current})
+        group = {i for i, r in enumerate(rows) if r["source"] == rows[current]["source"]}
+        skipped.symmetric_difference_update(group if batch else {current})
+        redraw()
+
+    def next_check(approve=False):
+        nonlocal current
+        remember()
+        if approve:
+            approved.add(current)
+        checks = pending()
+        if checks:
+            current = next((i for i in checks if i > current), checks[0])
         redraw()
 
     def finish():
+        nonlocal current
         remember()
-        selected = [{k: v for k, v in r.items() if k != "review"}
-                    for i, r in enumerate(rows) if i not in skipped]
+        held = {rows[i]["source"] for i in pending()} if batch else set()
+        selected = [{k: v for k, v in r.items() if k not in ("review", "uncertain")}
+                    for i, r in enumerate(rows) if i not in skipped and r["source"] not in held]
+        if batch and not selected:
+            if current not in pending():
+                next_check()
+            status.set("No files ready. Approve flagged sections or restore skipped files.")
+            return
         if not selected or any(not 1 <= len(r["category"]) <= 64 for r in selected):
             status.set("Select a section and enter a category of 1 to 64 characters for every selection.")
             return
@@ -233,10 +308,18 @@ def review_sections(parent, rows, save, existing=(), find_client=None, *, protec
                 f"Leave {len(skipped)} sections out of this import?", parent=window):
             return
         try:
-            save(selected)
+            saved = save(selected)
         except (ValueError, OSError, sqlite3.Error) as error:
             messagebox.showerror("Cannot save", str(error), parent=window)
             return
+        if batch:
+            rows[:] = [r for i, r in enumerate(rows) if i not in skipped and r["source"] not in saved]
+            if rows:
+                current = 0
+                skipped.clear()
+                approved.clear()
+                redraw()
+                return
         window.destroy()
 
     def suggest():
@@ -249,7 +332,7 @@ def review_sections(parent, rows, save, existing=(), find_client=None, *, protec
         preview.title("Review outgoing text")
         preview.transient(window)
         preview.grab_set()
-        notice = tk.Label(preview, text="Redact sensitive text here. Edits affect only this request, not the saved source.")
+        notice = tk.Label(preview, text="Redact text before sending. Keep the numbered items in order. Local originals stay intact.")
         notice.pack(pady=8)
         send = ttk.Button(preview, text="Send to ChatGPT")
         send.pack(side="bottom", pady=8)
@@ -258,12 +341,17 @@ def review_sections(parent, rows, save, existing=(), find_client=None, *, protec
         editor.insert("end", json.dumps([dict(id=i, title=r["heading"], text=r["content"])
                                         for i, r in enumerate(included, 1)], ensure_ascii=False, indent=2))
         replies = SimpleQueue()
+        cancelled = threading.Event()
+        preview.bind("<Destroy>", lambda event: cancelled.set() if event.widget == preview else None)
 
         def worker(text):
             try:
                 client = find_client() if find_client else None
-                reply = search.run_chatgpt(search.organize_prompt(text), client=client)
-                replies.put(search.apply_labels(included, reply))
+                def request(prompt):
+                    if cancelled.is_set():
+                        raise ValueError("Cancelled")
+                    return search.run_chatgpt(prompt, client=client)
+                replies.put(search.classify_batch(included, text, request))
             except Exception:
                 replies.put(None)
 
@@ -277,18 +365,17 @@ def review_sections(parent, rows, save, existing=(), find_client=None, *, protec
                 send.configure(state="normal")
                 editor.configure(state="normal")
                 return
+            approved.clear()
             for row, proposed in zip(included, result):
                 proposed["review"] = " ".join(filter(None, (row.get("review"), proposed["review"])))
                 row.update(proposed)
+                row.pop("uncertain", None)
             preview.destroy()
             redraw()
 
         def submit():
             text = editor.get("1.0", "end-1c")
-            if not 1 <= len(text) <= 125000:
-                notice.configure(text="Send between 1 and 125,000 characters.")
-                return
-            if not messagebox.askyesno("Online classification", "Send this text to OpenAI through Codex? "
+            if not messagebox.askyesno("Online classification", "Send this text to OpenAI through Codex in one or more requests? "
                     "Only continue if authorized to share it.", parent=preview):
                 return
             editor.configure(state="disabled")
@@ -300,9 +387,14 @@ def review_sections(parent, rows, save, existing=(), find_client=None, *, protec
 
     listing.bind("<<ListboxSelect>>", select)
     ttk.Button(footer, text="Suggest with ChatGPT…", command=suggest).pack(side="left")
-    if not protected:
+    if batch:
+        ttk.Button(footer, text="Next check", command=next_check).pack(side="left")
+        ttk.Button(footer, text="Approve section", command=lambda: next_check(True)).pack(side="left")
+        ttk.Button(footer, text="Skip / keep file", command=toggle).pack(side="left")
+    elif not protected:
         ttk.Button(footer, text="Skip / keep section", command=toggle).pack(side="left", padx=8)
-    ttk.Button(footer, text="Apply labels" if protected else "Save and index", command=finish).pack(side="right")
+    action = "Save ready files" if batch else "Apply labels" if protected else "Save and index"
+    ttk.Button(footer, text=action, command=finish).pack(side="right")
     redraw()
 
 
@@ -798,6 +890,7 @@ class DeskIndex:
         self.button(nav, "Categories", lambda: topic_browser(root, group_topics(self.records)))
         self.button(nav, "Coverage", self.coverage)
         self.button(nav, "Organize…", lambda: organize_file(root, self.folder, self.after_import, self.records))
+        self.button(nav, "Import folder…", lambda: import_folder(root, self.folder, self.after_import, self.records))
         actions = self.row()
         self.button(actions, "+ Note", self.compose)
         self.button(actions, "Import files", self.import_files)

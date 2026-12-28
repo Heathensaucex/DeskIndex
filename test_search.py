@@ -20,6 +20,82 @@ class IndexTests(unittest.TestCase):
     def titles(self, query):
         return [row["heading"] for row in search_notes(self.records, query, self.folder)]
 
+    def test_folder_review_keeps_whole_documents(self):
+        import tkinter as tk
+        from tkinter import ttk
+        from deskindex import review_sections
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        root.withdraw()
+        rows = [dict(source=name, heading=heading, content=heading, review=flag)
+                for name, heading, flag in [("first.md", "Seeds", "Check"),
+                                            ("first.md", "Water", ""),
+                                            ("second.md", "Pots", "Check")]]
+        saved = []
+
+        def save(selected):
+            saved.extend(selected)
+            return {r["source"] for r in selected}
+
+        review_sections(root, rows, save, batch=True)
+        window = root.winfo_children()[0]
+        buttons = {b.cget("text"): b for frame in window.winfo_children()
+                   for b in frame.winfo_children() if isinstance(b, ttk.Button)}
+        buttons["Save ready files"].invoke()
+        self.assertFalse(saved)
+        buttons["Approve section"].invoke()
+        buttons["Save ready files"].invoke()
+        self.assertEqual([r["heading"] for r in saved], ["Seeds", "Water"])
+        self.assertEqual([r["source"] for r in rows], ["second.md"])
+
+
+    def test_folder_scan(self):
+        from search import scan_folder, save_organized
+        incoming = self.folder.parent / "incoming"
+        sub = incoming / "nested"
+        sub.mkdir(parents=True)
+        (incoming / "Seed procedure.md").write_text("# Jar\nKeep dry.", encoding="utf-8")
+        (sub / "Seed procedure.md").write_text("Different", encoding="utf-8")
+        (sub / "demo.md").write_text("Existing", encoding="utf-8")
+        (sub / "tools.csv").write_text("Item,Size\nSpade,Small", encoding="utf-8")
+        (sub / "empty.txt").touch()
+        excluded = incoming / "excluded"
+        excluded.mkdir()
+        (excluded / ".no-import").touch()
+        (excluded / "hidden.txt").write_text("Hidden", encoding="utf-8")
+        paths, rows, issues = scan_folder(incoming, self.folder)
+        self.assertEqual(set(paths), {"Seed procedure.md", "tools.csv"})
+        self.assertEqual(len(issues), 4)
+        self.assertEqual(rows[0]["kind"], "Procedure")
+        for row in rows:
+            save_organized(self.folder, paths[row["source"]], [row])
+        self.assertFalse(scan_folder(incoming, self.folder)[1])
+        self.records = load_notes(self.folder)
+        self.assertEqual(self.titles("seed procedure")[0], "Jar")
+        self.assertIn("Spade", self.titles("spade")[0])
+
+    def test_reviewed_batch_boundaries(self):
+        import json
+        from search import classify_batch
+        rows = [dict(content="Original", heading="Plant") for _ in range(42)]
+        outgoing = [dict(id=i+1, text="Edited") for i in range(len(rows))]
+        sizes = []
+
+        def classify(prompt):
+            self.assertNotIn("Original", prompt)
+            items = json.loads(prompt.splitlines()[-1])
+            sizes.append(len(items))
+            return json.dumps([dict(id=item["id"], category="Garden", kind="Training",
+                                    priority="Normal") for item in items])
+
+        result = classify_batch(rows, json.dumps(outgoing), classify)
+        self.assertEqual(sizes, [40, 2])
+        self.assertEqual([r["content"] for r in result], ["Original"] * 42)
+        with self.assertRaises(ValueError):
+            classify_batch(rows, json.dumps(outgoing[::-1]), classify)
+        self.assertEqual(sizes, [40, 2])
+
+
     def test_reviewed_labels_and_coverage(self):
         from contextlib import closing
         import json
