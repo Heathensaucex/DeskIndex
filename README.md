@@ -10,10 +10,36 @@ entirely offline. Results take you to a specific section or spreadsheet row.
 Echo Core can extract answers directly from your library. Local and online
 language models are optional.
 
+## Documents and saved screenshots
+
+Choose **PDF / Word / Images** for PDF, DOCX, Google Docs web exports
+(a ZIP with one HTML page), PNG, JPEG, WebP, BMP, TIFF and GIF. For Google
+Docs, download a Word, PDF or zipped web export first. The app keeps a
+snapshot of the original file. It does not sync changes from Drive.
+
+Install the optional readers in the environment that runs the app.
+
+```sh
+python -m pip install Pillow python-docx pypdfium2 lxml
+```
+
+For local text recognition on Windows with Python 3.12, also install
+`winsdk` and the appropriate Windows language pack. Without local recognition,
+review images manually or choose **Read image with ChatGPT**. This sends
+one image after confirmation. Editing the text does not redact the image.
+Check the transcription against the preview before applying it. Label
+suggestions use a separate text-only request.
+
+The reader extracts main document text, headings, common tables, embedded
+images and PDF pages. Complex layouts, automatic numbering, drawings and
+headers may lose detail. GIFs use the first frame. Use **Open original file**
+to check the saved source. Files over 128 MB require splitting.
+
 ## Import a folder
 
 Choose **Import folder** to scan subfolders for Markdown, text, CSV, TSV
-and XLSX files. Each filename must be unique. The scan skips excluded
+and XLSX files as well as the document and image types above. Each filename
+must be unique. The scan skips excluded
 folders and reports collisions or unreadable documents.
 
 Use **Suggest with ChatGPT** for optional classification. Review the outgoing
@@ -44,7 +70,8 @@ passages and linked image files. It checks the current library, so it
 cannot identify a file that was never supplied. Document imports can copy
 referenced local images up to 32 MB each from the source folder and its
 subfolders. Existing images are never overwritten. Check any conflict
-warnings before relying on the images. Image text is not indexed.
+warnings before relying on the images. Import pictures linked from Markdown
+separately to recognize their text.
 
 ## Personalized results
 

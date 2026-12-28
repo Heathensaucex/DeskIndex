@@ -114,12 +114,192 @@ def show_coverage(parent, report):
     box.configure(state="disabled")
 
 
+def image_review(parent, row, done, find_client):
+    from io import BytesIO
+    from queue import SimpleQueue
+    from tkinter import ttk
+    from PIL import Image, ImageTk
+    win = tk.Toplevel(parent)
+    win.title("Check image and transcription")
+    win.geometry(f"{min(1160, win.winfo_screenwidth()-60)}x{min(760, win.winfo_screenheight()-110)}")
+    win.transient(parent)
+    win.grab_set()
+    win.configure(bg=BG, padx=12, pady=12)
+    status = tk.StringVar(win, "Review names, numbers, order and exceptions. The source file stays intact.")
+    tk.Label(win, textvariable=status, bg=BG, fg=MINT, wraplength=760).pack(anchor="w")
+    bar = tk.Frame(win, bg=BG)
+    bar.pack(side="bottom", fill="x", pady=8)
+    panel = tk.PanedWindow(win, orient="horizontal", bg=BG, sashwidth=8)
+    panel.pack(fill="both", expand=True)
+    view = tk.Frame(panel)
+    panel.add(view, stretch="always", minsize=200)
+    canvas = tk.Canvas(view, bg=PANEL, highlightthickness=0)
+    for side, axis in (("right", "y"), ("bottom", "x")):
+        scroll = ttk.Scrollbar(view, orient="vertical" if axis == "y" else "horizontal",
+                               command=getattr(canvas, axis+"view"))
+        canvas.configure(**{axis+"scrollcommand": scroll.set})
+        scroll.pack(side=side, fill=axis)
+    canvas.pack(expand=True, fill="both")
+    source = Image.open(BytesIO(row["_image"]))
+    def zoom(fit):
+        image = source.copy()
+        if fit:
+            image.thumbnail((max(250, canvas.winfo_width()), max(200, canvas.winfo_height())))
+        canvas.photo = ImageTk.PhotoImage(image, master=win)
+        canvas.delete("all")
+        canvas.create_image(0, 0, anchor="nw", image=canvas.photo)
+        canvas.configure(scrollregion=canvas.bbox("all"))
+    fields = tk.Frame(panel, bg=BG)
+    panel.add(fields, stretch="always", minsize=240)
+    title = ttk.Entry(fields, width=44)
+    title.pack(fill="x", pady=6)
+    title.insert(0, row["heading"])
+    editor = scrolledtext.ScrolledText(fields, width=44, wrap="word", undo=True,
+                                       bg=PANEL, fg=TEXT, insertbackground=MINT)
+    editor.pack(fill="both", expand=True)
+    initial = row["content"].rsplit("\nImage: ", 1)[0]
+    editor.insert("end", initial)
+    proposal = {}
+    replies = SimpleQueue()
+
+    def worker():
+        try:
+            replies.put(search.transcribe_image(row["_image"], find_client() if find_client else None))
+        except Exception:
+            replies.put(None)
+
+    def poll():
+        if replies.empty():
+            win.after(150, poll)
+            return
+        result = replies.get()
+        for widget in (ask, apply, title, editor):
+            widget.configure(state="normal")
+        if result is None:
+            status.set("No valid response. Check sign-in or edit the local text.")
+            return
+        proposal.update(result)
+        title.delete(0, "end")
+        title.insert(0, result["title"])
+        editor.delete("1.0", "end")
+        editor.insert("end", result["text"])
+        status.set("Compare the draft with the image. Close without applying to discard changes.")
+
+    def send():
+        if not messagebox.askyesno("Send one image?",
+                "Send the entire displayed image, including any private details, to OpenAI through Codex? "
+                "Editing the text does not redact the image. Only proceed if authorized.", parent=win):
+            return
+        for widget in (ask, apply, title, editor):
+            widget.configure(state="disabled")
+        status.set("Reading image… Closing discards the response but cannot recall it.")
+        threading.Thread(target=worker, daemon=True).start()
+        poll()
+
+    def save():
+        text = editor.get("1.0", "end-1c").strip()
+        if not title.get().strip() or not text:
+            status.set("Enter a title and transcription.")
+            return
+        row.update(heading=title.get().strip(), content=text + "\nImage: " + row["preview"])
+        if proposal:
+            row.update(keywords=proposal["keywords"], category=proposal["category"].strip()[:64] or row["category"])
+        win.destroy()
+        done()
+
+    ttk.Button(bar, text="Fit", command=lambda: zoom(True)).pack(side="left")
+    ttk.Button(bar, text="100%", command=lambda: zoom(False)).pack(side="left")
+    ask = ttk.Button(bar, text="Read image with ChatGPT…", command=send)
+    ask.pack(side="left", padx=10)
+    apply = ttk.Button(bar, text="Apply transcription", command=save)
+    apply.pack(side="right")
+    win.after(100, zoom, True)
+
+
+def source_link(box, documents, row):
+    import os
+    if Path(row["source"]).suffix.lower() not in search.DOCUMENT_TYPES:
+        return
+    for doc in documents.cache.values():
+        if doc.source != row["source"] or not doc.sections:
+            continue
+        name = doc.sections[0].get("original", "")
+        if not re.fullmatch(r"[a-f0-9]{64}\.[a-z]+", name) or Path(name).suffix not in search.DOCUMENT_TYPES:
+            return
+        path = documents.folder / "originals" / name
+        if not path.is_file() or not path.resolve().is_relative_to(documents.folder.resolve()):
+            box.insert("end", "Original file missing\n")
+            return
+        def open_file(event):
+            if sys.platform == "win32":
+                os.startfile(path)
+            else:
+                subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(path)])
+        tag = "original_" + name.split(".")[0]
+        box.tag_configure(tag, foreground=MINT, underline=True)
+        box.tag_bind(tag, "<Button-1>", open_file)
+        box.insert("end", "Open original file\n", tag)
+        return
+
+
+
 def import_folder(parent, folder, refresh, existing, find_client=None, *, read_special=None, save_special=None):
-    from collections import defaultdict
     name = filedialog.askdirectory(parent=parent, title="Choose a folder including its subfolders")
     if not name:
         return
-    paths, rows, issues = search.scan_folder(Path(name), folder, read_special)
+    prepare_import(parent, folder, refresh, existing, find_client,
+                   lambda: search.scan_folder(Path(name), folder, read_special), save_special)
+
+
+def import_visuals(parent, folder, refresh, existing, find_client=None):
+    patterns = " ".join("*"+s for s in sorted(search.DOCUMENT_TYPES))
+    names = filedialog.askopenfilenames(parent=parent, title="Choose documents or saved screenshots",
+            filetypes=[("Documents and screenshots", patterns), ("Google Docs exports", "*.docx *.zip *.pdf")])
+    if not names:
+        return
+
+    def load():
+        paths, rows, issues = {}, [], []
+        for name in names:
+            path = Path(name)
+            try:
+                if path.name in paths or (folder / (path.name+".rows.json")).exists():
+                    raise ValueError("Filename already used. Rename the new copy.")
+                rows.extend(search.read_visual(path))
+                paths[path.name] = path
+            except Exception as error:
+                issues.append(f"{path.name} - {error}")
+        return paths, rows, issues
+
+    prepare_import(parent, folder, refresh, existing, find_client, load)
+
+
+def prepare_import(parent, folder, refresh, existing, find_client, load, save_special=None):
+    from queue import SimpleQueue
+    replies = SimpleQueue()
+    progress = tk.Toplevel(parent)
+    progress.title("Preparing import")
+    tk.Label(progress, text="Reading files and recognizing images locally…", padx=30, pady=20).pack()
+
+    def worker():
+        try:
+            replies.put(load())
+        except Exception as error:
+            replies.put(({}, [], [str(error)]))
+
+    def poll():
+        if replies.empty():
+            progress.after(100, poll)
+            return
+        progress.destroy()
+        review_import(parent, folder, refresh, existing, find_client, save_special, *replies.get())
+
+    threading.Thread(target=worker, daemon=True).start()
+    poll()
+
+
+def review_import(parent, folder, refresh, existing, find_client, save_special, paths, rows, issues):
+    from collections import defaultdict
     if issues:
         show_coverage(parent, "Skipped during folder scan\n\n" + "\n".join(issues))
     if not rows:
@@ -225,6 +405,12 @@ def review_sections(parent, rows, save, existing=(), find_client=None, *, protec
         controls.append(field)
     hint = tk.Label(detail, bg=BG, fg=MINT, wraplength=460, justify="left")
     hint.pack(anchor="w", pady=6)
+    def edit_picture():
+        remember()
+        image_review(window, rows[current], redraw, find_client)
+    picture = ttk.Button(detail, text="View image / edit text / ChatGPT…", command=edit_picture)
+    if any("_image" in row for row in rows):
+        picture.pack(fill="x", pady=4)
     body = scrolledtext.ScrolledText(detail, wrap="word", bg=PANEL, fg=TEXT, width=40, height=10)
     body.pack(fill="both", expand=True)
     current = 0
@@ -241,6 +427,7 @@ def review_sections(parent, rows, save, existing=(), find_client=None, *, protec
 
     def display():
         row = rows[current]
+        picture.configure(state="normal" if "_image" in row else "disabled")
         for key, field in zip(("category", "kind", "priority"), controls):
             field.set(row[key])
         hint.configure(text=row.get("review") or row.get("uncertain") or "Original text • read only")
@@ -891,6 +1078,7 @@ class DeskIndex:
         self.button(nav, "Coverage", self.coverage)
         self.button(nav, "Organize…", lambda: organize_file(root, self.folder, self.after_import, self.records))
         self.button(nav, "Import folder…", lambda: import_folder(root, self.folder, self.after_import, self.records))
+        self.button(nav, "PDF / Word / Images…", lambda: import_visuals(root, self.folder, self.after_import, self.records))
         actions = self.row()
         self.button(actions, "+ Note", self.compose)
         self.button(actions, "Import files", self.import_files)
@@ -1147,6 +1335,7 @@ class DeskIndex:
             if row.get("kind"):
                 label += f" / {row['kind']} / {row['priority']} / {row['category']}"
             box.insert("end", key[0]+label+"\n", "meta")
+            source_link(box, self.documents, row)
             body = box.index("end-1c")
             box.insert("end", row["content"]+"\n\n")
             for term in re.findall(r"\w{3,}", query)[:3]:

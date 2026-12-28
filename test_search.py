@@ -20,6 +20,77 @@ class IndexTests(unittest.TestCase):
     def titles(self, query):
         return [row["heading"] for row in search_notes(self.records, query, self.folder)]
 
+    def test_picture_snapshot(self):
+        from search import read_visual, save_organized, transcribe_image
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Install Pillow for image import")
+        capture = self.folder.parent / "Garden.png"
+        Image.new("RGB", (64, 40), "white").save(capture)
+        with patch("search.recognize_image", return_value="Plant seeds\nKeep dry."):
+            rows = read_visual(capture)
+        self.assertEqual(rows[0]["heading"], "Plant seeds")
+        with patch("search.run_chatgpt", return_value="{}"):
+            with self.assertRaises(ValueError):
+                transcribe_image(rows[0]["_image"])
+        with patch("search.recognize_image", side_effect=ImportError):
+            self.assertIn("review", read_visual(capture)[0])
+        save_organized(self.folder, capture, rows)
+        self.assertEqual((self.folder / "originals" / rows[0]["original"]).read_bytes(), capture.read_bytes())
+        self.records = load_notes(self.folder)
+        self.assertIn("Plant seeds", self.titles("keep dry"))
+        with self.assertRaises(FileExistsError):
+            save_organized(self.folder, capture, rows)
+
+    def test_document_exports(self):
+        import zipfile
+        from search import read_visual
+        try:
+            import docx
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Install document dependencies")
+        picture = self.folder.parent / "jar.png"
+        Image.new("RGB", (60, 30), "white").save(picture)
+        document = docx.Document()
+        document.add_heading("Spring garden", 1)
+        document.add_paragraph("Wash tools.")
+        table = document.add_table(rows=1, cols=2)
+        table.cell(0, 0).text = "Beans"
+        table.cell(0, 1).text = "March"
+        document.add_picture(str(picture))
+        word = picture.with_suffix(".docx")
+        document.save(word)
+        web = picture.with_suffix(".zip")
+        with zipfile.ZipFile(web, "w") as out:
+            out.writestr("garden.html", '<h1>Spring garden</h1><p>Wash tools.</p><img src="jar.png">')
+            out.write(picture, "jar.png")
+        with patch("search.recognize_image", return_value="Seed packets"):
+            for path in (word, web):
+                text, image = read_visual(path)
+                self.assertEqual(text["heading"], "Spring garden")
+                self.assertIn("Wash tools.", text["content"])
+                self.assertIn("Seed packets", image["content"])
+                if path == word:
+                    self.assertIn("Beans | March", text["content"])
+
+    def test_scanned_document(self):
+        from search import read_visual
+        try:
+            import pypdfium2
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Install PDF dependencies")
+        path = self.folder.parent / "journal.pdf"
+        page = Image.new("RGB", (100, 80), "white")
+        page.save(path, save_all=True, append_images=[page])
+        with patch("search.recognize_image", return_value="Seed inventory"):
+            rows = read_visual(path)
+        self.assertEqual(len(rows), 2)
+        self.assertIn("Page 2", rows[1]["heading"])
+        self.assertIn("Seed inventory", rows[0]["content"])
+
     def test_folder_review_keeps_whole_documents(self):
         import tkinter as tk
         from tkinter import ttk
