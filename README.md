@@ -249,10 +249,46 @@ steps. It quotes up to three excerpts with numbered references. The matched term
 count measures word coverage, not the probability that an answer is correct.
 Read the original passages below the answer to check context and exceptions.
 
-**Local model** sends a question and passages to a server you operate on
+**Local model** can send a question and passages to a server you operate on
 127.0.0.1 port 8080. It must implement POST /v1/chat/completions, accept the
 model alias `local` and run without authentication. Use a trusted server that
-does not forward prompts. No mode automatically switches to another.
+does not forward prompts. If the connection is refused, DeskIndex tries
+installed Qwen weights locally. A saved adapter takes precedence over the
+server. No local mode automatically switches to an online provider.
+
+### Learning from search and local training
+
+In Search Indexer, select a useful match, open the original or copy text from
+the preview. Repeated choices can move a result above a closer folder.
+Automatic previews earn no credit. Selecting a different match over time
+reduces the old preference. SQLite keeps hashed query and result features
+separately for each folder and each Include subfolders setting. Keep these
+databases private. Hashing does not guarantee anonymity.
+
+For optional CPU training, install `torch transformers gguf accelerate safetensors`
+in the app's Python environment and install `qwen2.5:1.5b` with Ollama in
+its default model store. Provision these separately before going offline.
+The app reads existing weights locally. Allow several GB of free memory.
+
+1. Refresh the sources. Check the selection, including any linked folders.
+2. Choose **Train LLM**, a time limit and a pass count. Select **Start local training**.
+   Keep the app running and the computer awake. Offline search stays available.
+3. Use **Stop and save** or wait for the first limit. DeskIndex saves every
+   50 updates and on a normal stop. Each run starts fresh.
+4. Choose **Local model** in the same scope. Changed training text or base
+   weights disable the old adapter. Train again to use the new data.
+
+Training fits a small rank-eight adapter on the last feed-forward layer
+using indexed text, skipping sections labeled Index or Template. Original
+weights stay frozen. Keep adapter files private because they can retain
+source material. This experiment can change generated answers and may
+reduce accuracy. Check the cited passages. Search feedback works independently.
+
+**Optional ChatGPT advice** requires Codex signed in with ChatGPT. Review
+and redact the question and up to ten headings before confirming. The
+request includes the edited text with instructions for ranking and suggesting
+places to look. You choose whether to promote the suggested result. No
+online calls are part of training.
 
 Each answer provider accepts a question and a list of ranked passages and
 returns text. The desktop app selects the provider in `echo_provider`, so the

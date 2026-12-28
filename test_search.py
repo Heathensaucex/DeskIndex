@@ -20,6 +20,54 @@ class IndexTests(unittest.TestCase):
     def titles(self, query):
         return [row["heading"] for row in search_notes(self.records, query, self.folder)]
 
+    def test_scoped_learning_and_changing_preferences(self):
+        from search import FolderEngines, new_child
+        root = self.folder
+        child = new_child(root, "Garden")
+        for directory in (root, child):
+            (directory / "Plants.md").write_text("# Herbs\nAngelica " + directory.name, encoding="utf-8")
+        engines = FolderEngines(root, root.parent / "cache").refresh()
+        first, second = engines.search(root, "angelica", True)
+        for _ in range(3):
+            engines.profile(root, True).reward("angelica", second, 3)
+        engines = FolderEngines(root, root.parent / "cache").refresh()
+        self.assertEqual(engines.search(root, "angelica", True)[0]["folder"], child)
+        self.assertEqual(engines.profile(root, False).rank("angelica", [first, second], folder_order=True)[0], first)
+        for _ in range(4):
+            engines.profile(root, True).reward("angelica", first, 3)
+        self.assertEqual(engines.search(root, "angelica", True)[0]["folder"], root)
+
+    def test_training_scope_and_fallback(self):
+        from search import training_data
+        index = Index(self.folder.parent / "data.sqlite")
+        row = dict(source="Seeds", heading="Planting", content="Plant basil in spring.")
+        index.sync([row, dict(row, heading="Directory", kind="Index"),
+                    dict(row, heading="Sample", kind="Template")])
+        initial, rows = training_data([index])
+        self.assertEqual([r[1] for r in rows], ["Planting"])
+        self.assertEqual(initial, training_data([index], signature_only=True)[0])
+        index.sync([dict(row, content="Plant mint in spring.")])
+        self.assertNotEqual(initial, training_data([index])[0])
+        with patch("search.generate_local", return_value="Guess [9]"):
+            answer = local_answer("When?", [row], indexes=[index], adapter_path=index.path)
+            self.assertIn("[1] Planting", answer)
+            self.assertIn(row["content"], answer)
+            self.assertNotIn("Guess", answer)
+        self.assertIn("Scan report", local_answer("Missing seeds", []))
+
+    def test_question_heading(self):
+        index = Index(self.folder.parent / "plants.sqlite")
+        index.sync([dict(source="Garden", heading="Seedling identification for spring planting",
+                         content="Look at the leaves."),
+                    dict(source="Calendar", heading="Festival",
+                         content="Spring planting activities and seedling crafts.")])
+        rows = index.search("How do I properly identify a seedling for spring planting?")
+        self.assertIn("identification", rows[0]["heading"])
+        from search import Relevance
+        passages = Relevance(self.folder).evidence("How to identify a seedling in spring?",
+                    lambda q: list(reversed(rows)), offline=True)
+        self.assertIn("identification", passages[0]["heading"])
+
     def test_folder_scope_and_refresh(self):
         from search import FolderEngines, new_child, copy_source
         root = self.folder
