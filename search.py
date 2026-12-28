@@ -84,6 +84,19 @@ def words(text):
     return re.findall(r"[^\W_]+", text.casefold())
 
 
+def file_topic(source):
+    """Use descriptive filenames while leaving generated names to content grouping."""
+    path = Path(source)
+    if path.suffix.lower() not in {".md", ".txt", ".csv", ".tsv", ".xlsx"}:
+        return ""
+    stem = re.sub(r"^\d+[ ._-]+", "", path.stem)
+    stem = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", stem)
+    parts = words(stem)
+    if not 2 <= len(parts) <= 10 or sum(p.isalpha() for p in parts) < 2:
+        return ""
+    return " ".join(parts).title()
+
+
 def word_forms(token):
     """Allow simple English inflections when grading broad FTS candidates."""
     yield token
@@ -470,6 +483,7 @@ class Index:
                     "SELECT source,heading,keywords,content FROM docs WHERE 1"+where+
                     " ORDER BY source,id LIMIT ?", (*args, limit))]
 
+            phrase = " ".join(words(query))
             learned = self.learning.aliases(keys) if self.learning and not phrases else {}
             candidates = {}
             def collect(table, expression, tier):
@@ -484,7 +498,19 @@ class Index:
                     body = row["passage"].casefold()
                     primary = title.split(" / ", 1)[0]
                     overlap = sum(t in body for t in keys)
-                    if tier == 4:
+                    if tier == -1:
+                        filename = file_topic(row["source"]).casefold()
+                        heading = " ".join(words(title))
+                        if phrase in (filename, heading):
+                            priority = 0
+                        elif f" {phrase} " in f" {filename} ":
+                            priority = 1
+                        elif f" {phrase} " in f" {heading} ":
+                            priority = 2
+                        else:
+                            continue
+                        rank = (tier, priority, row["doc"])
+                    elif tier == 4:
                         # Count distinct concepts across metadata and the specific passage.
                         fields = {form for token in words(title + " " + row["keywords"] + " " + body)
                                   for form in word_forms(token)}
@@ -501,6 +527,11 @@ class Index:
                     if identity not in candidates or rank < candidates[identity][0]:
                         candidates[identity] = (rank, row)
 
+            # Look up names separately so frequent body hits cannot crowd them out.
+            if not evidence and not phrases and 2 <= len(phrase.split()) <= 16:
+                # A camel-case filename is stored as a single term by SQLite.
+                compact = quoted(phrase.replace(" ", "")) + "*"
+                collect("terms", "{source heading} : " + quoted(phrase) + " OR source : " + compact, -1)
             if phrases:
                 rest = words(re.sub(r'"[^"]+"', " ", query))
                 collect("terms", " AND ".join([quoted(p) for p in phrases] +
@@ -560,6 +591,8 @@ class Index:
 
             def fusion(item):
                 key, (rank, _) = item
+                if rank[0] == -1:
+                    return (-1, rank[1], rank)
                 lexical = 1 / (60 + lexical_order[key]) if key in lexical_order else 0
                 semantic = 0.5 / (60 + semantic_order[key]) if key in semantic_order else 0
                 # Keep direct matches first, then combine the two rankings.
@@ -589,6 +622,8 @@ class Index:
                     text = db.execute("SELECT content FROM docs WHERE id=?", (row["doc"],)).fetchone()[0]
                 results.append(dict(source=name, heading=row["heading"], keywords=row["keywords"],
                                     content=text, snippet=row["passage"], rank=fusion((identity, (rank, row)))))
+                if rank[0] == -1:
+                    results[-1]["name_priority"] = rank[1]
                 if identity in semantic_scores:
                     results[-1]["semantic_similarity"] = round(semantic_scores[identity], 3)
                 if identity in neural_scores:
@@ -632,7 +667,12 @@ class Document:
         if path.name.endswith(".rows.json"):
             source = path.name.removesuffix(".rows.json")
             return cls(source, tuple(json.loads(text)))
-        return cls(path.name, tuple(parser(text, path.name)))
+        sections = parser(text, path.name)
+        # A document title immediately followed by a subheading has no body of its own.
+        title = re.match(r"\s*#[ \t]+([^\r\n]+)", text)
+        if sections and title and sections[0]["heading"] != title[1].strip():
+            sections[0]["heading"] = title[1].strip() + " / " + sections[0]["heading"]
+        return cls(path.name, tuple(sections))
 
 
 class Documents:
@@ -708,6 +748,7 @@ def group_topics(records):
         body = row["content"]
         explicit = re.search(r"(?im)^category:[ \t]*([^\r\n]{1,64})\r?$", body)
         label = (row.get("category") or (explicit[1] if explicit else "")).strip()
+        label = label or file_topic(row["source"])
         if label:
             groups[label.casefold()].append((label, row))
             continue
@@ -1101,13 +1142,13 @@ class Relevance:
                     weight = shared / (total + len(terms))
                     for result, points in db.execute("SELECT result,points FROM boosts WHERE phrase=?", (phrase,)):
                         scores[result] = max(scores.get(result, 0), points * weight)
-        if not scores:
+        if not scores and not any("name_priority" in row for row in rows):
             return rows
 
         def position(pair):
             index, row = pair
             identity = row.get("result_id") or self.identity(row)
-            return index - scores.get(identity, 0) * 0.6
+            return row.get("name_priority", 3), index - scores.get(identity, 0) * 0.6
         return [row for _, row in sorted(enumerate(rows), key=position)]
 
     def evidence(self, question, lookup, limit=5, *, offline=False, scoped=False):

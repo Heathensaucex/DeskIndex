@@ -68,6 +68,38 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(index.sync(docs.read(fingerprint(self.folder))), (0, 1))
         self.assertFalse(index.search("Saffron"))
 
+    def test_file_topics_and_direct_search(self):
+        from search import group_topics, import_file, Relevance
+        path = self.folder.parent / "07_seed-saving_guide.md"
+        path.write_text("# Preparation\nCollect ripe pods.\n## Storage\nKeep dry.", encoding="utf-8")
+        import_file(path, self.folder)
+        rows = load_notes(self.folder)
+        sections = group_topics(rows)["Seed Saving Guide"]
+        self.assertEqual([r["heading"] for r in sections], ["Preparation", "Storage"])
+        self.assertIn("Plants", group_topics([dict(sections[0], category="Plants")]))
+        noise = [dict(source="misc.txt", heading=str(i), content="Seed saving guide")
+                 for i in range(100)]
+        index = Index(self.folder.parent / "passages.sqlite")
+        index.sync(noise + rows)
+        model = Relevance(self.folder.parent)
+        for query in ("Seed Saving", "seed saving guide"):
+            hits = index.search(query, limit=2)
+            self.assertEqual([hit["content"] for hit in hits], ["Collect ripe pods.", "Keep dry."])
+            model.reward(query, noise[0], 4)
+            self.assertEqual(model.rank(query, [noise[0], *hits])[0], hits[0])
+            self.assertFalse(any("name_priority" in hit for hit in index.search(query, evidence=True)))
+
+    def test_compact_filename(self):
+        path = self.folder / "SeedSavingGuide.txt"
+        path.write_text("Collect pods.", encoding="utf-8")
+        self.records = load_notes(self.folder)
+        self.assertEqual(self.titles("seed saving")[0], path.name)
+
+    def test_title_before_subheading(self):
+        self.file.write_text("# Seed Saving Guide\n## First steps\nCollect pods.", encoding="utf-8")
+        self.records = load_notes(self.folder)
+        self.assertEqual(self.titles("seed saving"), ["Seed Saving Guide / First steps"])
+
     def test_categories(self):
         from search import group_topics
         def note(title, text="", keywords=""):
