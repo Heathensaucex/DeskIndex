@@ -10,6 +10,28 @@ entirely offline. Results take you to a specific section or spreadsheet row.
 Echo Core can extract answers directly from your library. Local and online
 language models are optional.
 
+## Organize a document
+
+Choose **Organize** to review a Markdown or plain text file section by
+section. The app flags identical bodies for review and suggests labels from
+the filename and headings. Adjust the category, type and priority, then
+choose which sections to keep. Priority helps order close search matches.
+Saving creates a local snapshot with the reviewed labels and original
+section text. Keep the source if you need its exact formatting or skipped
+sections later.
+
+**Suggest with ChatGPT** opens an editable preview of the outgoing text.
+Redact anything private before confirming. Only send material you have
+permission to share. The app validates the returned labels and keeps the
+local text for indexing. You can finish offline if a request fails.
+
+**Coverage** compares loaded sections with SQLite and reports missing
+passages and linked image files. It checks the current library, so it
+cannot identify a file that was never supplied. Document imports can copy
+referenced local images up to 32 MB each from the source folder and its
+subfolders. Existing images are never overwritten. Check any conflict
+warnings before relying on the images. Image text is not indexed.
+
 ## Personalized results
 
 The first two results open automatically. Click a title or preview to expand

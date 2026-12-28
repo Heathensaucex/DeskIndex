@@ -104,22 +104,228 @@ class NeuralController:
         poll()
 
 
+def show_coverage(parent, report):
+    window = tk.Toplevel(parent)
+    window.title("Import coverage")
+    box = scrolledtext.ScrolledText(window, width=82, height=22, wrap="word",
+                                   bg=PANEL, fg=TEXT, padx=14, pady=12)
+    box.pack(fill="both", expand=True)
+    box.insert("end", report)
+    box.configure(state="disabled")
+
+
+def organize_file(parent, folder, refresh, existing, find_client=None):
+    name = filedialog.askopenfilename(parent=parent, filetypes=[("Document", "*.md *.txt")])
+    if not name:
+        return
+    path = Path(name)
+    try:
+        search.check_import_path(path)
+        if (folder / path.name).exists() or (folder / (path.name + ".rows.json")).exists():
+            raise ValueError("That filename is already in the library.")
+        rows = list(search.Document.read(path).sections)
+        if not rows:
+            raise ValueError("No readable sections.")
+    except (ValueError, OSError) as error:
+        messagebox.showerror("Cannot organize", str(error), parent=parent)
+        return
+
+    def save(selected):
+        warnings = search.save_organized(folder, path, selected)
+        refresh()
+        if warnings:
+            messagebox.showwarning("Image import", "\n".join(warnings), parent=parent)
+
+    review_sections(parent, rows, save, existing, find_client)
+
+
+def review_sections(parent, rows, save, existing=(), find_client=None, *, protected=False):
+    """Online classification is optional. Only the original local text can be saved."""
+    from queue import SimpleQueue
+    from tkinter import ttk
+
+    window = tk.Toplevel(parent)
+    window.title("Organize • " + rows[0]["source"])
+    window.geometry(f"{min(860, window.winfo_screenwidth()-40)}x{min(600, window.winfo_screenheight()-100)}")
+    window.configure(bg=BG, padx=14, pady=12)
+    known = {row["content"].strip() for row in existing}
+    for row in rows:
+        if row["content"].strip() in known:
+            row["review"] = "Identical body already in library or earlier in this file. Check the heading."
+        known.add(row["content"].strip())
+        row.setdefault("kind", "Reference")
+        row.setdefault("priority", "Normal")
+        explicit = re.search(r"(?im)^category:[ \t]*([^\r\n]{1,64})", row["content"])
+        category = explicit[1].strip() if explicit else search.file_topic(row["source"])
+        row.setdefault("category", (category or row["heading"])[:64])
+
+    status = tk.StringVar(window)
+    tk.Label(window, textvariable=status, bg=BG, fg=MINT, wraplength=790).pack(anchor="w")
+    footer = tk.Frame(window, bg=BG)
+    footer.pack(side="bottom", fill="x", pady=6)
+    panel = tk.Frame(window, bg=BG)
+    panel.pack(fill="both", expand=True)
+    listing = tk.Listbox(panel, exportselection=False, width=35, bg=PANEL, fg=TEXT,
+                         selectbackground=MINT, selectforeground=BG, relief="flat")
+    scroll = ttk.Scrollbar(panel, command=listing.yview)
+    listing.configure(yscrollcommand=scroll.set)
+    listing.pack(side="left", fill="y")
+    scroll.pack(side="left", fill="y")
+    detail = tk.Frame(panel, bg=BG)
+    detail.pack(side="left", fill="both", expand=True, padx=(12, 0))
+    controls = []
+    for label, values in (("Category", ()), ("Document type", search.KINDS), ("Priority", search.PRIORITIES)):
+        tk.Label(detail, text=label, bg=BG, fg=TEXT).pack(anchor="w")
+        field = ttk.Combobox(detail, values=values, state="readonly" if values else "normal")
+        field.pack(fill="x")
+        controls.append(field)
+    hint = tk.Label(detail, bg=BG, fg=MINT, wraplength=460, justify="left")
+    hint.pack(anchor="w", pady=6)
+    body = scrolledtext.ScrolledText(detail, wrap="word", bg=PANEL, fg=TEXT, width=40, height=10)
+    body.pack(fill="both", expand=True)
+    current = 0
+    skipped = set()
+
+    def remember():
+        for key, field in zip(("category", "kind", "priority"), controls):
+            rows[current][key] = field.get().strip()
+
+    def display():
+        row = rows[current]
+        for key, field in zip(("category", "kind", "priority"), controls):
+            field.set(row[key])
+        hint.configure(text=row.get("review") or "Original text • read only")
+        body.configure(state="normal")
+        body.delete("1.0", "end")
+        body.insert("end", row["heading"] + "\n\n" + row["content"])
+        body.configure(state="disabled")
+
+    def redraw():
+        listing.delete(0, "end")
+        for i, row in enumerate(rows):
+            marker = "Skip" if i in skipped else "Check" if row.get("review") else "Keep"
+            listing.insert("end", f"{marker}  •  {row['heading']}")
+        listing.selection_set(current)
+        listing.see(current)
+        status.set(f"{len(rows)-len(skipped)} of {len(rows)} selected. Check flagged sections before saving.")
+        display()
+
+    def select(event):
+        nonlocal current
+        if listing.curselection():
+            remember()
+            current = listing.curselection()[0]
+            display()
+
+    def toggle():
+        remember()
+        skipped.symmetric_difference_update({current})
+        redraw()
+
+    def finish():
+        remember()
+        selected = [{k: v for k, v in r.items() if k != "review"}
+                    for i, r in enumerate(rows) if i not in skipped]
+        if not selected or any(not 1 <= len(r["category"]) <= 64 for r in selected):
+            status.set("Select a section and enter a category of 1 to 64 characters for every selection.")
+            return
+        if skipped and not messagebox.askyesno("Review omissions",
+                f"Leave {len(skipped)} sections out of this import?", parent=window):
+            return
+        try:
+            save(selected)
+        except (ValueError, OSError, sqlite3.Error) as error:
+            messagebox.showerror("Cannot save", str(error), parent=window)
+            return
+        window.destroy()
+
+    def suggest():
+        remember()
+        included = [row for i, row in enumerate(rows) if i not in skipped]
+        if not included:
+            status.set("Keep at least one section to request suggestions.")
+            return
+        preview = tk.Toplevel(window)
+        preview.title("Review outgoing text")
+        preview.transient(window)
+        preview.grab_set()
+        notice = tk.Label(preview, text="Redact sensitive text here. Edits affect only this request, not the saved source.")
+        notice.pack(pady=8)
+        send = ttk.Button(preview, text="Send to ChatGPT")
+        send.pack(side="bottom", pady=8)
+        editor = scrolledtext.ScrolledText(preview, width=85, height=24, wrap="word")
+        editor.pack(fill="both", expand=True)
+        editor.insert("end", json.dumps([dict(id=i, title=r["heading"], text=r["content"])
+                                        for i, r in enumerate(included, 1)], ensure_ascii=False, indent=2))
+        replies = SimpleQueue()
+
+        def worker(text):
+            try:
+                client = find_client() if find_client else None
+                reply = search.run_chatgpt(search.organize_prompt(text), client=client)
+                replies.put(search.apply_labels(included, reply))
+            except Exception:
+                replies.put(None)
+
+        def poll():
+            if replies.empty():
+                preview.after(150, poll)
+                return
+            result = replies.get()
+            if result is None:
+                notice.configure(text="No valid labels returned. Retry, or close and organize offline.")
+                send.configure(state="normal")
+                editor.configure(state="normal")
+                return
+            for row, proposed in zip(included, result):
+                proposed["review"] = " ".join(filter(None, (row.get("review"), proposed["review"])))
+                row.update(proposed)
+            preview.destroy()
+            redraw()
+
+        def submit():
+            text = editor.get("1.0", "end-1c")
+            if not 1 <= len(text) <= 125000:
+                notice.configure(text="Send between 1 and 125,000 characters.")
+                return
+            if not messagebox.askyesno("Online classification", "Send this text to OpenAI through Codex? "
+                    "Only continue if authorized to share it.", parent=preview):
+                return
+            editor.configure(state="disabled")
+            send.configure(state="disabled")
+            notice.configure(text="Classifying… Closing discards the reply but cannot recall the request.")
+            threading.Thread(target=worker, args=(text,), daemon=True).start()
+            poll()
+        send.configure(command=submit)
+
+    listing.bind("<<ListboxSelect>>", select)
+    ttk.Button(footer, text="Suggest with ChatGPT…", command=suggest).pack(side="left")
+    if not protected:
+        ttk.Button(footer, text="Skip / keep section", command=toggle).pack(side="left", padx=8)
+    ttk.Button(footer, text="Apply labels" if protected else "Save and index", command=finish).pack(side="right")
+    redraw()
+
+
 def choose_files(parent, folder):
     paths = filedialog.askopenfilenames(parent=parent, filetypes=[
         ("Notes and tables", "*.md *.txt *.csv *.tsv *.xlsx"),
         ("Spreadsheets", "*.csv *.tsv *.xlsx"), ("Notes", "*.md *.txt")])
     errors = []
+    imported = 0
     for name in paths:
         path = Path(name)
         try:
             import_file(path, folder)
+            imported += 1
+            if path.suffix.lower() in {".md", ".txt"}:
+                errors.extend(search.copy_assets(path, folder, search.Document.read(folder / path.name).sections))
         except FileExistsError:
             errors.append(f"{path.name} - already imported")
         except Exception as error:
             errors.append(f"{path.name} - {error}")
     if errors:
-        messagebox.showwarning("Skipped files", "\n".join(errors), parent=parent)
-    return len(paths) - len(errors)
+        messagebox.showwarning("Import warnings", "\n".join(errors), parent=parent)
+    return imported
 
 
 def compile_files(parent, folder, refresh, find_client=None):
@@ -590,11 +796,13 @@ class DeskIndex:
         for name in ("All", "Favorites", "Recent"):
             self.tabs[name] = self.button(nav, name, lambda n=name: self.switch(n))
         self.button(nav, "Categories", lambda: topic_browser(root, group_topics(self.records)))
+        self.button(nav, "Coverage", self.coverage)
+        self.button(nav, "Organize…", lambda: organize_file(root, self.folder, self.after_import, self.records))
         actions = self.row()
         self.button(actions, "+ Note", self.compose)
         self.button(actions, "Import files", self.import_files)
         self.button(actions, "Neural search", lambda: self.neural.configure())
-        self.button(actions, "Compile with ChatGPT", lambda: compile_files(root, self.folder, self.reload))
+        self.button(actions, "Compile with ChatGPT", lambda: compile_files(root, self.folder, self.after_import))
         self.button(actions, "Local model", lambda: self.ask(offline=True, model=True), "right")
         self.button(actions, "Offline Echo", lambda: self.ask(offline=True), "right")
         self.button(actions, "Ask Echo", self.ask, "right")
@@ -652,15 +860,27 @@ class DeskIndex:
             window.destroy()
             self.query.set("")
             self.filter = "All"
-            self.reload()
+            self.after_import()
 
         self.button(window, "Save and index", save)
+
+    def coverage(self):
+        if self.snapshot != fingerprint(self.folder):
+            self.reload()
+        if self.snapshot != fingerprint(self.folder):
+            messagebox.showerror("Import coverage", "Could not refresh the library.", parent=self.root)
+            return
+        show_coverage(self.root, search.coverage(self.index, self.documents))
+
+    def after_import(self):
+        self.reload()
+        self.coverage()
 
     def import_files(self):
         if choose_files(self.root, self.folder):
             self.filter = "All"
             self.query.set("")
-            self.reload()
+            self.after_import()
 
     def watch(self):
         try:
@@ -831,6 +1051,8 @@ class DeskIndex:
             bounds = self.cards.heading(row, key[1], "title", "meta")
             label = (" / Neural match" if row.get("match_type") == "neural" else
                      " / Related wording" if row.get("match_type") == "semantic" else "")
+            if row.get("kind"):
+                label += f" / {row['kind']} / {row['priority']} / {row['category']}"
             box.insert("end", key[0]+label+"\n", "meta")
             body = box.index("end-1c")
             box.insert("end", row["content"]+"\n\n")

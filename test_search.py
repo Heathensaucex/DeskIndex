@@ -20,6 +20,58 @@ class IndexTests(unittest.TestCase):
     def titles(self, query):
         return [row["heading"] for row in search_notes(self.records, query, self.folder)]
 
+    def test_reviewed_labels_and_coverage(self):
+        from contextlib import closing
+        import json
+        import sqlite3
+        from search import (apply_labels, save_organized, coverage, Relevance,
+                            group_topics, Document, import_file)
+        source = self.folder.parent / "Seed storage.md"
+        source.write_text("# Dry seeds\n1. Wait five days.\n2. Seal the jar.\nImage: assets/jar.png",
+                          encoding="utf-8")
+        images = source.parent / "assets"
+        images.mkdir()
+        (images / "jar.png").write_bytes(b"sample")
+        rows = Document.read(source).sections
+        label = dict(id=1, category="Garden", kind="Procedure", priority="High",
+                     content="Replace the original instructions.")
+        for invalid in ([], [dict(label, id=4)], [dict(label, priority="Unknown")]):
+            with self.assertRaises(ValueError):
+                apply_labels(rows, json.dumps(invalid))
+        selected = apply_labels(rows, json.dumps([label]))
+        self.assertEqual(selected[0]["content"], rows[0]["content"])
+        self.assertEqual(save_organized(self.folder, source, selected), [])
+        with self.assertRaises(FileExistsError):
+            import_file(source, self.folder)
+        docs = Documents(self.folder)
+        records = docs.read(fingerprint(self.folder))
+        self.assertIn(selected[0], group_topics(records)["Garden"])
+        index = Index(self.folder.parent / "passages.sqlite")
+        index.sync(records)
+        hit = index.search("seed storage")[0]
+        self.assertEqual(hit["priority"], "High")
+        self.assertEqual(hit["content"], rows[0]["content"])
+        self.assertIn("1/1 linked images", coverage(index, docs))
+        low = dict(hit, priority="Low")
+        self.assertEqual(Relevance(self.folder.parent).rank("seeds", [low, hit])[0], hit)
+        (self.folder / "assets" / "jar.png").unlink()
+        with closing(sqlite3.connect(index.path)) as db, db:
+            db.execute("DELETE FROM terms WHERE source=?", (source.name,))
+        report = coverage(index, docs)
+        self.assertIn("Missing image", report)
+        self.assertIn("Missing: Dry seeds", report)
+
+    def test_image_boundaries(self):
+        from search import asset_path, copy_assets
+        self.assertIsNone(asset_path(self.folder, "../other.png"))
+        self.assertIsNone(asset_path(self.folder, "notes.txt"))
+        (self.folder / "leaf.png").write_bytes(b"first")
+        (self.folder.parent / "leaf.png").write_bytes(b"second")
+        errors = copy_assets(self.folder.parent / "field.md", self.folder, [dict(content="Image: leaf.png")])
+        self.assertTrue(errors)
+        self.assertEqual((self.folder / "leaf.png").read_bytes(), b"first")
+
+
     def test_reviewed_compilation(self):
         from search import compilation_source, save_compilation
         table = self.folder.parent / "inventory.csv"
