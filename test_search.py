@@ -20,6 +20,74 @@ class IndexTests(unittest.TestCase):
     def titles(self, query):
         return [row["heading"] for row in search_notes(self.records, query, self.folder)]
 
+    def test_folder_scope_and_refresh(self):
+        from search import FolderEngines, new_child, copy_source
+        root = self.folder
+        first = new_child(root, "Seeds")
+        second = new_child(root, "Tools")
+        nested = new_child(first, "Notes")
+        for directory in (root, first, second, nested):
+            (directory / "Guide.md").write_text("# Garden\nOrchard " + directory.name, encoding="utf-8")
+        engines = FolderEngines(root, root.parent / "cache").refresh()
+        hits = engines.search(root, "orchard")
+        self.assertEqual([h["depth"] for h in hits], [0, 1, 1, 2])
+        self.assertEqual([h["folder"] for h in engines.search(first, "orchard")], [first])
+        self.assertEqual([h["folder"] for h in engines.search(first, "orchard", True)], [first, nested])
+        self.assertEqual(engines.refresh().processed, 0)
+        with self.assertRaises(FileExistsError):
+            copy_source(first / "Guide.md", second)
+        with self.assertRaises(ValueError):
+            new_child(first, "..")
+        (nested / "Guide.md").unlink()
+        (first / "Guide.md").write_text("# Meadow\nWildflowers", encoding="utf-8")
+        engines.refresh()
+        self.assertEqual(engines.processed, 1)
+        self.assertFalse(engines.search(first, "orchard", True))
+        self.assertEqual(engines.search(first, "wildflowers")[0]["heading"], "Meadow")
+
+    def test_folder_references_and_cycles(self):
+        from search import FolderEngines, new_child
+        root = self.folder
+        a = new_child(root, "Garden")
+        b = new_child(root, "Orchard")
+        outside = new_child(root.parent, "Photographs")
+        hidden = new_child(root, "Hidden")
+        (hidden / ".no-import").touch()
+        for folder in (a, b, outside, hidden):
+            (folder / "list.txt").write_text("Seeds", encoding="utf-8")
+        links = {a / "Trees.lnk": b, b / "Plants.lnk": a, a / "Pictures.lnk": outside}
+        for link in links:
+            link.touch()
+        with patch("search.folder_shortcut", side_effect=links.get):
+            engines = FolderEngines(root, root.parent / "cache").refresh()
+        self.assertEqual(engines.scope(a, False), {a: (0, False), b: (1, True), outside: (1, True)})
+        self.assertEqual(engines.scope(root, True)[b], (1, False))
+        self.assertNotIn(hidden, engines.counts)
+        self.assertEqual(len(engines.search(a, "seeds")), 3)
+        self.assertEqual(len(engines.search(outside, "seeds")), 1)
+        for link in links:
+            link.unlink()
+        engines.refresh()
+        self.assertEqual(len(engines.search(a, "seeds")), 1)
+
+    def test_folder_screenshot(self):
+        from search import FolderEngines, copy_source, new_child
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Install Pillow for image import")
+        folder = new_child(self.folder, "Pictures")
+        picture = folder / "Flower.png"
+        Image.new("RGB", (80, 30), "white").save(picture)
+        engines = FolderEngines(self.folder, self.folder.parent / "cache")
+        with patch("search.recognize_image", return_value="Crocus planting") as read:
+            engines.refresh()
+            engines.refresh()
+            read.assert_called_once()
+        hit = engines.search(folder, "crocus")[0]
+        self.assertTrue(engines.picture(hit))
+        self.assertEqual(copy_source(picture, self.folder).read_bytes(), picture.read_bytes())
+
     def test_picture_snapshot(self):
         from search import read_visual, save_organized, transcribe_image
         try:

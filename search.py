@@ -1300,6 +1300,218 @@ def store_visual(folder, row, stored):
         stored.add(relative)
 
 
+def folder_shortcut(path, target=None):
+    """Inspect or create a Windows shortcut without starting its target."""
+    import os
+    if os.name != "nt" or path.suffix.lower() != ".lnk":
+        raise ValueError("Folder shortcuts require Windows and pywin32.")
+    import pythoncom
+    import win32com.client
+    pythoncom.CoInitialize()
+    link = None
+    try:
+        link = win32com.client.Dispatch("WScript.Shell").CreateShortcut(str(path))
+        if target is not None:
+            if path.exists() or path.is_symlink():
+                raise FileExistsError(path.name)
+            if str(target).startswith("\\\\") or not target.is_dir():
+                raise ValueError("Choose a directory.")
+            link.TargetPath = str(target.resolve())
+            link.Save()
+        raw = link.TargetPath
+        if not raw or not Path(raw).is_absolute() or raw.startswith("\\\\") or link.Arguments:
+            raise ValueError("Expected a local folder shortcut.")
+        dest = Path(raw).resolve()
+        if not dest.is_dir():
+            raise ValueError("Folder unavailable or shortcut points to a file.")
+        return dest
+    finally:
+        link = None
+        pythoncom.CoUninitialize()
+
+
+def new_child(parent, name):
+    """Accept one folder name, never a relative route or drive."""
+    if (not name.strip() or name != name.strip() or name.endswith(".") or name.startswith(".")
+            or re.search(r'[<>:"/\\|?*]', name) or Path(name).is_reserved()):
+        raise ValueError("Use one visible folder name without path separators.")
+    child = parent / name
+    child.mkdir()
+    return child
+
+
+def copy_source(source, destination):
+    import shutil
+    check_import_path(source)
+    if source.is_symlink() or not source.is_file():
+        raise ValueError("Choose a regular file.")
+    target = destination / source.name
+    check_import_path(target)
+    with source.open("rb") as incoming, target.open("xb") as output:
+        shutil.copyfileobj(incoming, output)
+    return target
+
+
+class FolderEngines:
+    """Keep each directory's direct files in its own index, combining hits at search time."""
+    def __init__(self, root, storage):
+        self.root = Path(root).resolve()
+        self.storage = Path(storage).resolve()
+        self.indexes = {}
+        self.children = {}
+        self.links = {}
+        self.warnings = []
+        self.counts = {}
+        self.processed = 0
+
+    def allowed(self, path):
+        if path.is_relative_to(self.storage):
+            return False
+        return not any((p / ".private").exists() or (p / ".no-import").exists()
+                       for p in (path, *path.parents))
+
+    def refresh(self, report=lambda message: None):
+        from collections import deque
+        if not self.root.is_dir() or not self.allowed(self.root):
+            raise ValueError("Choose an accessible folder outside excluded libraries.")
+        self.storage.mkdir(parents=True, exist_ok=True)
+        self.indexes.clear()
+        self.children.clear()
+        self.links.clear()
+        self.warnings.clear()
+        self.counts.clear()
+        self.processed = 0
+        queue = deque([self.root])
+        visited = set()
+        while queue:
+            folder = queue.popleft()
+            if folder in visited:
+                continue
+            visited.add(folder)
+            if not self.allowed(folder):
+                self.warnings.append(f"Excluded: {folder}")
+                continue
+            try:
+                files = []
+                children, links = [], []
+                for path in sorted(folder.iterdir()):
+                    if (path.name.startswith((".", "~$")) or path.is_symlink()
+                            or getattr(path, "is_junction", lambda: False)()):
+                        continue
+                    suffix = path.suffix.lower()
+                    if path.is_dir():
+                        children.append(path)
+                    elif suffix == ".lnk" and folder.is_relative_to(self.root):
+                        try:
+                            target = folder_shortcut(path)
+                            if folder.is_relative_to(target):
+                                raise ValueError("Shortcut to this folder or its parent ignored.")
+                            links.append(target)
+                        except Exception as error:
+                            self.warnings.append(f"{path.name} - {error}")
+                    elif path.is_file() and suffix in DOCUMENT_TYPES | {".txt", ".md", ".csv", ".tsv", ".xlsx"}:
+                        files.append(path)
+                self.children[folder], self.links[folder] = children, links
+                queue.extend(children + links)
+                self._sync(folder, files, report)
+            except (OSError, sqlite3.Error) as error:
+                self.warnings.append(f"{folder} - {error}")
+        return self
+
+    def _sync(self, folder, files, report):
+        key = hashlib.sha256(str(folder).encode()).hexdigest()
+        database = self.storage / (key + ".sqlite")
+        if not files and not database.exists():
+            self.counts[folder] = 0
+            return
+        index = Index(database)
+        records = []
+        with closing(sqlite3.connect(index.path)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS sources(name TEXT PRIMARY KEY, stamp TEXT, sections TEXT)")
+            db.execute("CREATE TABLE IF NOT EXISTS pictures(ref TEXT PRIMARY KEY, data BLOB)")
+            remaining = {name for name, in db.execute("SELECT name FROM sources")}
+            for path in files:
+                try:
+                    info = path.stat()
+                    stamp = f"{info.st_mtime_ns}-{info.st_size}"
+                    cached = db.execute("SELECT sections FROM sources WHERE name=? AND stamp=?",
+                                        (path.name, stamp)).fetchone()
+                    if cached:
+                        sections = json.loads(cached[0])
+                    else:
+                        report(path.name)
+                        suffix = path.suffix.lower()
+                        if suffix in DOCUMENT_TYPES:
+                            sections = read_visual(path)
+                        elif suffix in {".md", ".txt"}:
+                            sections = list(Document.read(path).sections)
+                        else:
+                            sections = list(spreadsheet(path))
+                        if not sections:
+                            raise ValueError("No readable sections")
+                        for row in sections:
+                            row.pop("_original", None)
+                            if "_image" in row:
+                                db.execute("INSERT OR REPLACE INTO pictures VALUES(?,?)",
+                                           (row["preview"], row.pop("_image")))
+                        db.execute("INSERT OR REPLACE INTO sources VALUES(?,?,?)",
+                                   (path.name, stamp, json.dumps(sections)))
+                        self.processed += 1
+                    for row in sections:
+                        if row.get("review"):
+                            self.warnings.append(f"{path.name} - {row['review']}")
+                    remaining.discard(path.name)
+                    records.extend(sections)
+                except Exception as error:
+                    self.warnings.append(f"{path} - {error}")
+            db.executemany("DELETE FROM sources WHERE name=?", ((n,) for n in remaining))
+            used = {r.get("preview") for r in records}
+            stale = [(ref,) for ref, in db.execute("SELECT ref FROM pictures") if ref not in used]
+            db.executemany("DELETE FROM pictures WHERE ref=?", stale)
+        index.sync(records)
+        self.indexes[folder] = index
+        self.counts[folder] = len(records)
+
+    def scope(self, folder, recursive):
+        """Breadth first traversal gives the shortest route priority and stops cycles."""
+        from collections import deque
+        queue = deque([(folder, 0, False)])
+        levels = {}
+        while queue:
+            node, depth, reference = queue.popleft()
+            if node in levels or node not in self.counts:
+                continue
+            levels[node] = (depth, reference)
+            if recursive or reference:
+                queue.extend((child, depth+1, reference) for child in self.children[node])
+            queue.extend((link, depth+1, True) for link in self.links[node])
+        return levels
+
+    def search(self, folder, query, recursive=None, limit=100):
+        if recursive is None:
+            recursive = folder == self.root
+        hits = []
+        for node, (depth, reference) in self.scope(folder, recursive).items():
+            if node not in self.indexes:
+                continue
+            for row in self.indexes[node].search(query, limit, neural=False):
+                row.update(folder=node, depth=depth, reference=reference)
+                hits.append(row)
+        def priority(row):
+            rank = row.get("rank", (0,))
+            return (rank[0] > 0, row["depth"], rank, row["source"].casefold())
+        return sorted(hits, key=priority)[:limit]
+
+    def picture(self, row):
+        refs = image_refs(row["content"])
+        if refs:
+            with closing(sqlite3.connect(self.indexes[row["folder"]].path)) as db:
+                match = db.execute("SELECT data FROM pictures WHERE ref=?", (refs[-1],)).fetchone()
+                if match:
+                    return match[0]
+        return None
+
+
 def scan_folder(root, folder, read_special=None):
     """Collect whole documents without modifying the library or following links."""
     import os

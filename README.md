@@ -10,6 +10,25 @@ entirely offline. Results take you to a specific section or spreadsheet row.
 Echo Core can extract answers directly from your library. Local and online
 language models are optional.
 
+## Search Indexer
+
+Open **Search Indexer** for offline folder search. Use **Open folder** to
+arrange files manually or **Choose root** to select an existing tree.
+The root combines all descendants. Each subfolder starts with its direct
+files and any references. Toggle **Include subfolders** to widen a search.
+Each directory has a separate SQLite index. Among direct matches, level
+zero comes first. Each nested folder or reference adds one level.
+
+On Windows, install `pywin32` for **Link folder**. You can also put a
+local folder shortcut inside the tree manually. Refresh after moving files
+or changing links. Only add trusted references. Shared targets appear once
+per search and links inside external folders are ignored.
+
+Use **Copy files to folder** for entire originals or **Save excerpt** to
+edit selected text into a new note. Folder search keeps its local caches
+separate from library chat. Removing a link changes the search scope but
+does not erase cached data. **Help** opens a longer guide on demand.
+
 ## Documents and saved screenshots
 
 Choose **PDF / Word / Images** for PDF, DOCX, Google Docs web exports

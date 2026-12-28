@@ -243,6 +243,426 @@ def source_link(box, documents, row):
 
 
 
+def show_help(parent, *, extra=""):
+    """This window is only created by a Help button."""
+    window = tk.Toplevel(parent)
+    window.title("DeskIndex Help")
+    window.geometry("780x620")
+    window.configure(bg=BG, padx=15, pady=12)
+    bar = tk.Frame(window, bg=BG)
+    bar.pack(fill="x", pady=(0, 10))
+    text = scrolledtext.ScrolledText(window, wrap="word", bg=PANEL, fg=TEXT, padx=18, pady=16,
+                                    font=("Segoe UI", 11), spacing3=5, relief="flat")
+    text.pack(fill="both", expand=True)
+    text.tag_configure("title", foreground=MINT, font=("Segoe UI", 15, "bold"), spacing1=12)
+    def section(label, title, body):
+        mark = text.index("end-1c")
+        tk.Button(bar, text=label, bg=PANEL, fg=TEXT, relief="flat", padx=7,
+                  command=lambda: text.yview(mark)).pack(side="left", padx=2)
+        text.insert("end", title+"\n", "title")
+        text.insert("end", body.strip()+"\n\n")
+    section("Start", "TLDR • Search a folder in a minute", """
+1. Open Search Indexer. Click Open folder to see your starting folder in the file manager, or Choose root to use an existing folder.
+2. Put important guides at the top. Use New folder for less important material. Add files copies documents into the selected folder.
+3. Click Refresh after changes made outside the app. Select the top row for everything or a folder for just its own files and links.
+4. Type a phrase and press Enter. Select a match to read the text and see its picture. Double-click to open the original.
+5. Use Save excerpt to keep only useful text. Use Copy files to folder to keep entire files. Both leave the source in place.
+
+Already imported notes? Use the main search field. Enter searches offline. Ctrl+Enter asks online Echo. The folder browser has its own offline search.
+""")
+    section("Folders", "Set up independent search engines", """
+Search Indexer remembers one root on this computer. Choosing another root changes what you see without moving the files. The root combines its entire tree by default. Each folder has a separate local SQLite index for its direct files. The number in parentheses counts sections in those files. Empty folders can still contain other engines.
+
+Example layout
+Search Indexer
+    Field guide.pdf
+    Training
+        Plant care.docx
+        Examples
+            Spring.png
+    Inbox
+        Capture.png
+
+Search from the top to see everything. Select Training to search its own documents. Turn on Include subfolders to include Examples. Inbox stays separate. Select the root and clear Include subfolders for its direct files and references.
+
+Level 0 means the selected folder. A child adds one level. Grandchildren add two. Within direct matches the lowest number wins, with name and text relevance breaking ties. Broader suggestions follow direct matches. Changing the selected folder resets level 0.
+
+Use Open folder to move or rename documents manually. Click Refresh to pick up additions, changes and removals. Opening Search Indexer also refreshes it. Unchanged files reuse cached text. Scan report lists counts and warnings. Folder search is independent of existing libraries, favorites and chat.
+""")
+    section("Links", "Include another folder without copying it", """
+Select a folder inside your main tree. Choose Link folder and pick the folder you want to search. On Windows this writes a normal folder shortcut. The target remains where it is. A result marked ↗ came through a reference. Its first level is one below the folder containing the shortcut. Subfolders inside the target count as further levels.
+
+Manual setup on Windows
+Right-click the destination folder in File Explorer and choose Create shortcut, using Show more options if needed. Put the shortcut in the folder that should search it. Refresh. Remove the shortcut and refresh to stop including that route. Removing a shortcut leaves the target intact.
+
+Only add shortcuts you trust. Use local folder shortcuts, without arguments. Links to files, ancestors or network shares are ignored. The indexer skips hidden dot folders, symbolic links, junctions and excluded folders. Shortcuts inside external references are ignored. Repeated routes to the same directory count once at the shortest distance.
+""")
+    section("Transfer", "Build a curated collection", """
+Keep a capture folder separate from your finished guides. For example, create Inbox and Handbook under the root. Select Inbox and choose Link folder to point to your screenshot folder. Select that linked folder directly to search only the captures. Refresh after taking new screenshots.
+
+Select a result. Use Ctrl-click for several. Copy files to folder copies each complete original once, including all pages of a document. Choose Handbook as the destination. Existing files are never overwritten. Check the destination before copying confidential material.
+
+For only a few lines, use Save excerpt. Edit the text, remove private details and give it a descriptive title. Save to folder creates a new Markdown file. Save to current library sends the edited text to the library that opened this window. Images and original files stay behind. You can also select text in the preview and use Ctrl+C.
+
+A linked folder stays connected. A copy or excerpt is independent and will not receive later edits. Adding a file to a folder in the indexer writes to the actual folder, including when you select an external folder.
+""")
+    section("Library", "Import and organize permanent notes", """
+Libraries opens or creates separate collections. Use the add or import controls to write a note, import a folder, or select documents. A library import creates a snapshot. Changes to the source do not automatically update that snapshot.
+
+Supported sources include Markdown, plain text, CSV, TSV, Excel workbooks, Word documents, PDFs and common saved pictures. Download Google Docs as Word, PDF or a zipped web page. A cloud shortcut is not a document. The first spreadsheet row supplies column names. Image recognition can misread small characters. Check numbers, exceptions and tables against the original.
+
+In an import review, Next check visits repeated or uncertain items. Approve section clears a flag. Skip / keep file changes the entire selection. Save ready files saves complete documents and keeps unresolved files open. Closing discards pending decisions. Coverage compares saved sections with the index and checks linked images.
+
+Use Categories to browse topics. Quotation marks request a phrase. Try the filename or a short heading first. Click a result title to expand or collapse it. Ctrl+L selects the query, Escape clears it, Ctrl+T opens a search and Ctrl+W closes the current tab.
+""")
+    if extra:
+        section("Articles", "Structured articles", extra)
+    section("Privacy", "Offline search, AI and troubleshooting", """
+The folder indexer reads files locally. It saves searchable text and image previews in local databases. These caches are not encrypted. Removing a reference changes search scope. It does not securely erase cached data. Only index folders you are permitted to use.
+
+For library notes, Offline Echo uses local passages. Local model needs a configured local service. Neural search uses a compatible local model to suggest related wording. Ask Echo uses an online provider and can send matching text. Only use online features with permission.
+
+Suggest with ChatGPT sends the text shown for review. You can redact the outgoing text. Read image with ChatGPT sends the entire displayed picture after confirmation. Redacting text does not hide anything in the picture. Review proposed changes before saving.
+
+No results? Clear the search, check the root path and selected folder, enable Include subfolders, then Refresh. Check Scan report for unreadable files and broken links. The browser shows up to 200 matches, so narrow a broad search. If a screenshot has no text, check Windows recognition languages or import it into a library for manual transcription. For a library, use Reload and Coverage.
+""")
+    text.configure(state="disabled")
+    text.yview_moveto(0)
+    window.bind("<Escape>", lambda e: window.destroy())
+
+
+class FolderBrowser:
+    """A separate offline search surface. Library chat never reads these indexes."""
+    def __init__(self, parent, home, library, refresh_library, extra=""):
+        from tkinter import ttk
+        self.home, self.library, self.refresh_library = home, library, refresh_library
+        self.storage = home / ".folder-index"
+        self.storage.mkdir(exist_ok=True)
+        self.setting = self.storage / "root.txt"
+        self.root = home / "Search Indexer"
+        if self.setting.exists():
+            self.root = Path(self.setting.read_text(encoding="utf-8"))
+        else:
+            self.root.mkdir(exist_ok=True)
+        self.folder = self.root
+        self.busy = False
+        self.engine = None
+        self.hits = []
+        self.window = w = tk.Toplevel(parent)
+        w.title("Search Indexer")
+        w.geometry(f"{min(1160,w.winfo_screenwidth()-50)}x{min(740,w.winfo_screenheight()-100)}")
+        w.configure(bg=BG, padx=12, pady=12)
+        header = tk.Frame(w, bg=BG)
+        header.pack(fill="x")
+        self.status = tk.StringVar(w)
+        self.location = tk.StringVar(w)
+        self.recursive = tk.BooleanVar(w, True)
+        self.query = tk.StringVar(w)
+        self.buttons = []
+        def action(bar, label, command, side="left"):
+            b = ttk.Button(bar, text=label, command=command)
+            b.pack(side=side, padx=2)
+            self.buttons.append(b)
+        action(header, "Choose root…", self.choose)
+        action(header, "New folder", self.create)
+        action(header, "Add files…", self.add)
+        action(header, "Link folder…", self.link)
+        action(header, "Open folder", lambda: self.open_path(self.folder))
+        action(header, "Refresh", self.rebuild)
+        action(header, "Help", lambda: show_help(w, extra=extra), "right")
+        tk.Label(w, textvariable=self.location, bg=BG, fg=MINT, anchor="w").pack(fill="x", pady=6)
+        line = tk.Frame(w, bg=BG)
+        line.pack(fill="x", pady=(0, 10))
+        action(line, "Search", self.search, "right")
+        self.expand = ttk.Checkbutton(line, text="Include subfolders", variable=self.recursive, command=self.search)
+        self.expand.pack(side="right", padx=6)
+        entry = tk.Entry(line, textvariable=self.query, font=("Segoe UI", 13), bg=PANEL, fg=TEXT,
+                         insertbackground=MINT, relief="flat")
+        entry.pack(fill="x", expand=True, ipady=6)
+        entry.bind("<Return>", lambda e: self.search())
+        entry.bind("<Escape>", lambda e: (self.query.set(""), self.search()))
+        entry.focus_set()
+        bottom = tk.Frame(w, bg=BG)
+        bottom.pack(side="bottom", fill="x", pady=(8, 0))
+        action(bottom, "Open source", self.open_source)
+        action(bottom, "Copy files to folder…", self.copy)
+        action(bottom, "Save excerpt…", self.excerpt)
+        action(bottom, "Scan report", self.report, "right")
+        tk.Label(w, textvariable=self.status, bg=BG, fg=MINT, anchor="w").pack(side="bottom", fill="x", pady=4)
+        panes = tk.PanedWindow(w, orient="horizontal", bg=BG, sashwidth=7)
+        panes.pack(fill="both", expand=True)
+
+        def tree(title, width, mode):
+            frame = tk.Frame(panes, bg=PANEL)
+            panes.add(frame, minsize=130, width=width)
+            view = ttk.Treeview(frame, show="tree headings", selectmode=mode)
+            view.heading("#0", text=title, anchor="w")
+            view.column("#0", width=width-20, minwidth=100)
+            bar = ttk.Scrollbar(frame, command=view.yview)
+            bar.pack(side="right", fill="y")
+            view.configure(yscrollcommand=bar.set)
+            view.pack(fill="both", expand=True)
+            return view
+        self.tree = tree("Folder engines", 235, "browse")
+        self.results = tree("Matches • Ctrl-click to select files", 310, "extended")
+        self.tree.bind("<<TreeviewSelect>>", self.select)
+        self.results.bind("<<TreeviewSelect>>", self.preview)
+        self.results.bind("<Double-1>", lambda e: self.open_source())
+        self.box = scrolledtext.ScrolledText(panes, bg=PANEL, fg=TEXT, wrap="word", relief="flat",
+                                            font=("Segoe UI", 11), padx=14, pady=12, width=42)
+        panes.add(self.box, minsize=200, stretch="always")
+        self.box.tag_configure("heading", foreground=MINT, font=("Segoe UI", 14, "bold"))
+        self.box.tag_configure("match", background="#28605f")
+        self.rebuild()
+
+    def rebuild(self):
+        from queue import SimpleQueue
+        if self.busy:
+            return
+        self.busy = True
+        for button in self.buttons:
+            button.configure(state="disabled")
+        self.location.set(str(self.root))
+        self.status.set("Checking for new and changed files…")
+        replies = SimpleQueue()
+        engine = search.FolderEngines(self.root, self.storage)
+        def worker():
+            try:
+                replies.put(engine.refresh(replies.put))
+            except Exception as error:
+                replies.put(error)
+        def poll():
+            while not replies.empty():
+                result = replies.get()
+                if isinstance(result, str):
+                    self.status.set("Reading " + result)
+                    continue
+                self.busy = False
+                for button in self.buttons:
+                    button.configure(state="normal")
+                if isinstance(result, Exception):
+                    self.status.set(str(result))
+                    if self.engine:
+                        self.root = self.engine.root
+                        self.folder = self.root
+                        self.location.set(str(self.root))
+                    return
+                self.engine = result
+                self.setting.write_text(str(self.root), encoding="utf-8")
+                self.populate()
+                return
+            self.window.after(100, poll)
+        threading.Thread(target=worker, daemon=True).start()
+        poll()
+
+    def populate(self):
+        self.tree.delete(*self.tree.get_children())
+        self.nodes = {}
+        self.ids = {}
+        def branch(folder, parent="", prefix=""):
+            if folder not in self.engine.counts:
+                return
+            name = "Search Indexer" if folder == self.root else folder.name
+            key = self.tree.insert(parent, "end", text=f"{prefix}{name}  ({self.engine.counts[folder]})",
+                                   open=folder == self.root)
+            self.nodes[key] = folder
+            self.ids[folder] = key
+            for child in self.engine.children[folder]:
+                branch(child, key)
+        branch(self.root)
+        for folder in self.engine.counts:
+            if folder not in self.ids:
+                branch(folder, prefix="↗ ")
+        for folder, links in self.engine.links.items():
+            for target in links:
+                if target in self.ids and folder in self.ids:
+                    key = self.tree.insert(self.ids[folder], "end", text="↗ " + target.name)
+                    self.nodes[key] = target
+        if self.folder not in self.ids:
+            self.folder = self.root
+        if self.folder in self.ids:
+            key = self.ids[self.folder]
+            self.tree.selection_set(key)
+            self.tree.see(key)
+            self.select()
+
+    def select(self, event=None):
+        if self.busy or not self.tree.selection():
+            return
+        self.folder = self.nodes[self.tree.selection()[0]]
+        self.recursive.set(self.folder == self.root)
+        self.search()
+
+    def search(self):
+        if self.busy or not self.engine:
+            return
+        self.location.set(str(self.folder))
+        self.results.delete(*self.results.get_children())
+        self.hits = self.engine.search(self.folder, self.query.get().strip(), self.recursive.get(), 200)
+        for i, row in enumerate(self.hits):
+            label = ("↗ " if row["reference"] else "") + str(row["depth"]) + "  ·  " + row["heading"]
+            if row["folder"] != self.folder:
+                label += "  /  " + row["folder"].name
+            self.results.insert("", "end", iid=str(i), text=label)
+        total = len(self.hits)
+        self.status.set(f"{total}{'+' if total == 200 else ''} matches   •   {self.engine.processed} files read on refresh"
+                        f"   •   {len(self.engine.warnings)} warnings   •   Level 0 is highest")
+        if self.hits:
+            self.results.selection_set("0")
+        self.preview()
+
+    def selected(self):
+        return [self.hits[int(k)] for k in self.results.selection() if int(k) < len(self.hits)]
+
+    def preview(self, event=None):
+        from io import BytesIO
+        self.box.configure(state="normal")
+        self.box.delete("1.0", "end")
+        self.photo = None
+        rows = self.selected()
+        if rows:
+            row = rows[0]
+            self.box.insert("end", row["heading"] + "\n", "heading")
+            self.box.insert("end", str(row["folder"] / row["source"]) + "\n\n")
+            data = self.engine.picture(row)
+            if data:
+                from PIL import Image, ImageTk
+                image = Image.open(BytesIO(data))
+                image.thumbnail((max(320, self.box.winfo_width()-45), 450))
+                self.photo = ImageTk.PhotoImage(image, master=self.window)
+                self.box.image_create("end", image=self.photo)
+                self.box.insert("end", "\n\n")
+            text = re.sub(r"(?m)^Image: assets/[0-9a-f]{64}\.png$", "", row["content"]).strip()
+            start = self.box.index("end-1c")
+            self.box.insert("end", text)
+            for word in search.words(self.query.get())[:8]:
+                pos = self.box.search(word, start, stopindex="end", nocase=True)
+                if pos:
+                    self.box.tag_add("match", pos, f"{pos}+{len(word)}c")
+        else:
+            self.box.insert("end", "No matches. Try a shorter search, include subfolders or add files and refresh.")
+        self.box.configure(state="disabled")
+        self.box.yview_moveto(0)
+
+    def choose(self):
+        name = filedialog.askdirectory(parent=self.window, title="Choose the combined search root")
+        if name:
+            self.root = Path(name).resolve()
+            self.folder = self.root
+            self.rebuild()
+
+    def create(self):
+        name = simpledialog.askstring("New subfolder", f"Create inside {self.folder}", parent=self.window)
+        if name:
+            try:
+                self.folder = search.new_child(self.folder, name)
+                self.rebuild()
+            except (ValueError, OSError) as error:
+                messagebox.showerror("Cannot create folder", str(error), parent=self.window)
+
+    def link(self):
+        if not self.engine:
+            self.choose()
+            return
+        name = filedialog.askdirectory(parent=self.window, title="Reference a folder one level lower")
+        if name:
+            try:
+                target = Path(name).resolve()
+                if self.folder.is_relative_to(target) or not self.engine.allowed(target):
+                    raise ValueError("Choose an accessible folder outside the current folder's parent chain.")
+                if not self.folder.is_relative_to(self.root):
+                    raise ValueError("Create shortcuts in the main folder tree.")
+                search.folder_shortcut(self.folder / (target.name + ".lnk"), target)
+                self.rebuild()
+            except Exception as error:
+                messagebox.showerror("Cannot link folder", str(error), parent=self.window)
+
+    def add(self):
+        patterns = " ".join("*"+s for s in sorted(search.DOCUMENT_TYPES | {".txt",".md",".csv",".tsv",".xlsx"}))
+        files = filedialog.askopenfilenames(parent=self.window, filetypes=[("Searchable files", patterns)])
+        if files:
+            self.transfer(list(map(Path, files)), self.folder)
+
+    def copy(self):
+        sources = list(dict.fromkeys(r["folder"] / r["source"] for r in self.selected()))
+        if sources:
+            name = filedialog.askdirectory(parent=self.window, initialdir=self.root,
+                                           title=f"Copy {len(sources)} complete source files to…")
+            if name:
+                self.transfer(sources, Path(name))
+
+    def transfer(self, sources, folder):
+        issues = []
+        for path in sources:
+            try:
+                search.copy_source(path, folder)
+            except (ValueError, OSError) as error:
+                issues.append(f"{path.name} - {error}")
+        if issues:
+            show_coverage(self.window, "\n".join(issues))
+        self.rebuild()
+
+    def excerpt(self):
+        rows = self.selected()
+        if not rows:
+            return
+        w = tk.Toplevel(self.window)
+        w.title("Save selected text as a new note")
+        title = tk.Entry(w, width=65)
+        title.pack(fill="x", padx=10, pady=8)
+        title.insert(0, rows[0]["heading"])
+        body = scrolledtext.ScrolledText(w, width=70, height=18, wrap="word")
+        body.pack(fill="both", expand=True, padx=10)
+        body.insert("end", "\n\n".join(re.sub(r"(?m)^Image:.*$", "", r["content"]).strip() for r in rows))
+        def save(library=False):
+            name, text = title.get().strip(), body.get("1.0", "end-1c").strip()
+            if not name or not text:
+                return
+            if library:
+                target = self.library / ("note-"+uuid4().hex+".md")
+            else:
+                file = filedialog.asksaveasfilename(parent=w, initialdir=self.root, defaultextension=".md",
+                        initialfile=re.sub(r'[<>:"/\\|?*]', "-", name)[:75]+".md", filetypes=[("Markdown","*.md")])
+                if not file:
+                    return
+                target = Path(file)
+            try:
+                if target.suffix.lower() != ".md":
+                    raise ValueError("Choose a new Markdown file.")
+                search.check_import_path(target)
+                with target.open("x", encoding="utf-8") as output:
+                    output.write("# "+name+"\n"+text+"\n")
+            except (OSError, ValueError) as error:
+                messagebox.showerror("Cannot save note", str(error), parent=w)
+                return
+            w.destroy()
+            if library:
+                self.refresh_library()
+            else:
+                self.rebuild()
+        tk.Button(w, text="Save to folder…", command=save).pack(side="left", padx=10, pady=8)
+        tk.Button(w, text="Save to current library", command=lambda: save(True)).pack(side="right", padx=10)
+
+    def open_path(self, path):
+        import os
+        if sys.platform == "win32":
+            os.startfile(path)
+        else:
+            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(path)])
+
+    def open_source(self):
+        rows = self.selected()
+        if rows:
+            path = rows[0]["folder"] / rows[0]["source"]
+            if path.is_file() and not path.is_symlink():
+                self.open_path(path)
+
+    def report(self):
+        if self.engine:
+            lines = [f"{n} sections   {path}" for path, n in self.engine.counts.items()]
+            show_coverage(self.window, "\n".join(lines + ["", *self.engine.warnings]))
+
+
 def import_folder(parent, folder, refresh, existing, find_client=None, *, read_special=None, save_special=None):
     name = filedialog.askdirectory(parent=parent, title="Choose a folder including its subfolders")
     if not name:
@@ -1060,6 +1480,8 @@ class DeskIndex:
         picker.pack(side="right")
         self.documents = Documents(folder)
         self.button(header, "Reload", self.reload, "right")
+        self.button(header, "Help", lambda: show_help(root), "right")
+        self.button(header, "Search Indexer", lambda: FolderBrowser(root, home, folder, self.after_import), "right")
         self.button(header, "A+", lambda: self.zoom(1), "right")
         self.button(header, "A−", lambda: self.zoom(-1), "right")
         tk.Label(header, text="DeskIndex", font=("Segoe UI", 19, "bold"),
