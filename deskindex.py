@@ -243,6 +243,108 @@ def source_link(box, documents, row):
 
 
 
+def reference_line(box, row, index, open_entry=None, reward=None):
+    """Keep a number usable even when its original document is unavailable."""
+    number = row["reference_number"]
+    credited = False
+    if not hasattr(box, "reference_bindings"):
+        box.reference_bindings = {}
+    def action(text, key, callback):
+        tag = f"ref_{index}_{key}"
+        box.tag_configure(tag, foreground=MINT, underline=True)
+        for event, handler in (("<Button-1>", lambda event: callback()),
+                               ("<Enter>", lambda event: box.configure(cursor="hand2")),
+                               ("<Leave>", lambda event: box.configure(cursor=""))):
+            previous = box.reference_bindings.get((tag, event))
+            if previous:
+                box.tag_unbind(tag, event, previous)
+            box.reference_bindings[tag, event] = box.tag_bind(tag, event, handler)
+        box.insert("end", text, tag)
+
+    def credit():
+        nonlocal credited
+        if reward and not credited:
+            try:
+                reward()
+                credited = True
+            except sqlite3.Error:
+                pass
+
+    def copy():
+        box.clipboard_clear()
+        box.clipboard_append(number)
+        credit()
+        box.tag_configure(f"ref_{index}_copy", foreground="#99c7ff")
+
+    action("Copy " + number, "copy", copy)
+    box.insert("end", "    ")
+    if open_entry:
+        def show():
+            credit()
+            open_entry()
+        action(row["reference_title"], "open", show)
+    else:
+        box.insert("end", row["reference_title"])
+    box.insert("end", "   ·   " + row["reference_label"] + "\n", "meta")
+
+
+
+def insights_window(parent, profile):
+    from tkinter import ttk
+    window = tk.Toplevel(parent)
+    window.title("Search Insights")
+    window.configure(bg=BG, padx=16, pady=16)
+    tk.Label(window, text="Search Insights", font=("Segoe UI", 16, "bold"), bg=BG, fg=MINT).pack(anchor="w")
+    tk.Label(window, bg=BG, fg=TEXT, wraplength=670, justify="left", text=(
+        "Optional for this search scope. Stores submitted search text locally in plain text. "
+        "Keep off for sensitive queries. A selection is a signal of interest, not proof of accuracy. "
+        "Turning tracking off keeps previous counts until you clear them.")).pack(anchor="w", pady=8)
+    bar = tk.Frame(window, bg=BG)
+    bar.pack(fill="x", pady=6)
+    enabled = tk.BooleanVar(window)
+    box = scrolledtext.ScrolledText(window, width=78, height=22, wrap="word", bg=PANEL, fg=TEXT,
+                                    padx=14, pady=10, font=("Segoe UI", 11))
+    box.pack(fill="both", expand=True)
+    box.tag_configure("heading", foreground=MINT, font=("Segoe UI", 12, "bold"))
+
+    def refresh():
+        active, rows = profile.insights()
+        enabled.set(active)
+        box.configure(state="normal")
+        box.delete("1.0", "end")
+        gaps = sorted((r for r in rows if r[3]), key=lambda r: -r[2])
+        lower = sorted((r for r in rows if r[5]), key=lambda r: -r[5])
+        box.insert("end", "Knowledge gaps\n", "heading")
+        for question, _, misses, reason, _, _ in gaps:
+            hint = "Add the numbered entry" if reason == "Missing reference" else "Check sources and refresh"
+            box.insert("end", f"{misses} × {question}\n{reason} · {hint}\n\n")
+        if not gaps:
+            box.insert("end", "No outstanding misses recorded.\n")
+        box.insert("end", "\nSelections below the first three\n", "heading")
+        for row in lower:
+            box.insert("end", f"{row[5]} × {row[0]}\n")
+        if not lower:
+            box.insert("end", "None recorded.\n")
+        box.insert("end", "\nFrequent searches\n", "heading")
+        for question, searches, misses, _, used, _ in rows:
+            box.insert("end", f"{question}\n{searches} searches · {used} with a selection · {misses} misses\n\n")
+        if not rows:
+            box.insert("end", "Enable tracking, run a search and refresh this view.")
+        box.configure(state="disabled")
+
+    def clear():
+        if messagebox.askyesno("Clear Insights", "Remove recorded questions and counts for this scope? "
+                               "Search preferences will remain.", parent=window):
+            profile.set_insights(enabled.get(), clear=True)
+            refresh()
+    ttk.Checkbutton(bar, text="Record search text locally", variable=enabled,
+                    command=lambda: profile.set_insights(enabled.get())).pack(side="left")
+    ttk.Button(bar, text="Clear history", command=clear).pack(side="right")
+    ttk.Button(bar, text="Refresh", command=refresh).pack(side="right", padx=6)
+    refresh()
+
+
+
 def training_window(parent, indexes, profile, label, coach=None):
     from queue import SimpleQueue
     from tkinter import ttk
@@ -421,6 +523,13 @@ def show_help(parent, *, extra=""):
 
 Already imported notes? Use the main search field. Enter searches offline. Ctrl+Enter asks online Echo. The folder browser has its own offline search.
 """)
+    section("References", "Find a number and review search gaps", """
+Try orchid article, orchid wiki or a reference number. Click Copy beside a number to paste it elsewhere. A title match uses the saved heading. Suggested or possible matches can come from descriptions, body text or similar spelling. Verify them in the original source. Numbers are matched exactly, ignoring leading zeros. An index entry alone is not a procedure.
+
+For a simple catalog, use lines like 00412 | Orchid pots — Reuse clay containers. A heading like Article 00412 Orchid pots also works. Keep the number with its title. Use quotation marks to search for an exact phrase instead.
+
+Insights is optional in each library and folder scope. Enable only if you may keep plain-text queries locally. Press Enter to record a search. Refresh Insights to see frequently searched topics, first selections below the top three and searches with no results or missing references. Repeat a successful search after importing a source to clear its gap. Clear history removes these counts and queries without resetting ranking preferences.
+""")
     section("Folders", "Set up independent search engines", """
 Search Indexer remembers one root on this computer. Choosing another root changes what you see without moving the files. The root combines its entire tree by default. Each folder has a separate local SQLite index for its direct files. The number in parentheses counts sections in those files. Empty folders can still contain other engines.
 
@@ -493,8 +602,9 @@ No results? Clear the search, check the root path and selected folder, enable In
 
 class FolderBrowser:
     """A separate offline search surface. Library chat never reads these indexes."""
-    def __init__(self, parent, home, library, refresh_library, extra="", finder=None):
+    def __init__(self, parent, home, library, refresh_library, extra="", finder=None, reference_aliases=()):
         from tkinter import ttk
+        self.reference_aliases = reference_aliases
         self.home, self.library, self.refresh_library = home, library, refresh_library
         self.finder = finder
         self.last_query = ""
@@ -536,7 +646,7 @@ class FolderBrowser:
         tk.Label(w, textvariable=self.location, bg=BG, fg=MINT, anchor="w").pack(fill="x", pady=6)
         line = tk.Frame(w, bg=BG)
         line.pack(fill="x", pady=(0, 10))
-        action(line, "Search", self.search, "right")
+        action(line, "Search", self.submit_search, "right")
         action(line, "Train LLM", self.train, "right")
         action(line, "Local model", self.ask_local, "right")
         self.expand = ttk.Checkbutton(line, text="Include subfolders", variable=self.recursive, command=self.search)
@@ -544,7 +654,7 @@ class FolderBrowser:
         entry = tk.Entry(line, textvariable=self.query, font=("Segoe UI", 13), bg=PANEL, fg=TEXT,
                          insertbackground=MINT, relief="flat")
         entry.pack(fill="x", expand=True, ipady=6)
-        entry.bind("<Return>", lambda e: self.search())
+        entry.bind("<Return>", lambda e: self.submit_search())
         entry.bind("<Escape>", lambda e: (self.query.set(""), self.search()))
         entry.focus_set()
         bottom = tk.Frame(w, bg=BG)
@@ -553,6 +663,7 @@ class FolderBrowser:
         action(bottom, "Copy files to folder…", self.copy)
         action(bottom, "Save excerpt…", self.excerpt)
         action(bottom, "Scan report", self.report, "right")
+        action(bottom, "Insights", lambda: insights_window(w, self.profile()), "right")
         action(bottom, "ChatGPT advice…", self.coach, "right")
         tk.Label(w, textvariable=self.status, bg=BG, fg=MINT, anchor="w").pack(side="bottom", fill="x", pady=4)
         panes = tk.PanedWindow(w, orient="horizontal", bg=BG, sashwidth=7)
@@ -593,7 +704,7 @@ class FolderBrowser:
         self.location.set(str(self.root))
         self.status.set("Checking for new and changed files…")
         replies = SimpleQueue()
-        engine = search.FolderEngines(self.root, self.storage)
+        engine = search.FolderEngines(self.root, self.storage, self.reference_aliases)
         def worker():
             try:
                 replies.put(engine.refresh(replies.put))
@@ -671,6 +782,8 @@ class FolderBrowser:
         self.hits = self.engine.search(self.folder, self.last_query, self.recursive.get(), 200)
         for i, row in enumerate(self.hits):
             label = ("↗ " if row["reference"] else "") + str(row["depth"]) + "  ·  " + row["heading"]
+            if "reference_number" in row:
+                label = row["reference_number"] + "  ·  " + row["reference_title"]
             if row["folder"] != self.folder:
                 label += "  /  " + row["folder"].name
             self.results.insert("", "end", iid=str(i), text=label)
@@ -680,6 +793,13 @@ class FolderBrowser:
         if self.hits:
             self.results.selection_set("0")
         self.preview()
+
+    def submit_search(self):
+        if self.busy or not self.engine:
+            return
+        self.search()
+        request = search.reference_query(self.last_query, self.reference_aliases)
+        self.profile().record(self.last_query, self.hits, reference=bool(request))
 
     def profile(self):
         return self.engine.profile(self.folder, self.recursive.get())
@@ -717,7 +837,7 @@ class FolderBrowser:
         box.tag_configure("title", foreground=MINT)
         box.tag_configure("meta", foreground=MINT)
         rows = [dict(r, content=r.get("snippet", r["content"])) for r in self.hits
-                if r.get("kind") not in ("Index", "Template")][:5]
+                if "reference_number" not in r and r.get("kind") not in ("Index", "Template")][:5]
         answer_in_tab(box, self.last_query, rows, local_provider(indexes, self.profile()), True)
 
     def selected(self):
@@ -731,6 +851,8 @@ class FolderBrowser:
         rows = self.selected()
         if rows:
             row = rows[0]
+            if "reference_number" in row:
+                reference_line(self.box, row, 0, reward=lambda: self.credit(4))
             self.box.insert("end", row["heading"] + "\n", "heading")
             self.box.insert("end", str(row["folder"] / row["source"]) + "\n\n")
             data = self.engine.picture(row)
@@ -1711,6 +1833,7 @@ class DeskIndex:
             self.tabs[name] = self.button(nav, name, lambda n=name: self.switch(n))
         self.button(nav, "Categories", lambda: topic_browser(root, group_topics(self.records)))
         self.button(nav, "Coverage", self.coverage)
+        self.button(nav, "Insights", lambda: insights_window(root, self.learning))
         self.button(nav, "Organize…", lambda: organize_file(root, self.folder, self.after_import, self.records))
         self.button(nav, "Import folder…", lambda: import_folder(root, self.folder, self.after_import, self.records))
         self.button(nav, "PDF / Word / Images…", lambda: import_visuals(root, self.folder, self.after_import, self.records))
@@ -1838,6 +1961,8 @@ class DeskIndex:
     def submit(self):
         question = self.query.get().strip()
         self.results.open(("Search", question) if question else None)
+        if self.filter == "All":
+            self.learning.record(question, self.displayed, reference=bool(search.reference_query(question)))
 
     def ask(self, *, offline=False, model=False):
         question = self.query.get().strip()
@@ -1918,7 +2043,8 @@ class DeskIndex:
 
     def switch(self, name):
         self.filter = name
-        self.submit()
+        question = self.query.get().strip()
+        self.results.open(("Search", question) if question else None)
 
     def key_at(self, event):
         line = int(self.box.index(f"@{event.x},{event.y}").split(".")[0])
@@ -1945,7 +2071,7 @@ class DeskIndex:
         if self.results.active and self.results.active[0] != "Search":
             return
         query = self.query.get().strip()
-        rows = self.learning.rank(query, self.index.search(query, max(1, len(self.records)), neural=neural))
+        rows = self.learning.rank(query, self.index.lookup(query, max(60, len(self.records)), neural=neural))
         with closing(sqlite3.connect(self.folder.parent / "library.sqlite")) as db, db:
             saved = {(s, h): (seen or 0, star) for s, h, seen, star in db.execute("SELECT * FROM saved")}
         for name, tab in self.tabs.items():
@@ -1965,7 +2091,12 @@ class DeskIndex:
         box.configure(state="normal")
         self.cards.reset(query)
         self.ranges = []
-        for _, star, key, row in items[:60]:
+        self.displayed = [item[-1] for item in items[:60]]
+        for i, (_, star, key, row) in enumerate(items[:60]):
+            if "reference_number" in row:
+                reference_line(box, row, i,
+                               reward=lambda r=row: self.learning.reward(query, r, 4))
+                continue
             start = int(box.index("end-1c").split(".")[0])
             box.insert("end", "★  " if star else "☆  ", "star")
             bounds = self.cards.heading(row, key[1], "title", "meta")

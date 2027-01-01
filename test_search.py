@@ -20,6 +20,67 @@ class IndexTests(unittest.TestCase):
     def titles(self, query):
         return [row["heading"] for row in search_notes(self.records, query, self.folder)]
 
+    def test_reference_search(self):
+        from search import reference_query
+        index = Index(self.folder.parent / "garden.sqlite")
+        rows = [dict(source="List.md", heading="Garden directory",
+                     content="00412 | Orchid pots — Reuse clay containers\n00913 | Bulbs — Winter storage"),
+                dict(source="Article 07321.md", heading="Orchid watering", content="Check dry roots."),
+                dict(source="Journal", heading="Orchid", content="Orchid notes")]
+        index.sync(rows)
+        for query in ("orchid article", "Wiki orchid", "orchid references", "document ID for orchid"):
+            hits = index.lookup(query)
+            self.assertEqual({r["reference_number"] for r in hits[:2]}, {"00412", "07321"})
+            self.assertNotIn("reference_number", hits[2])
+        self.assertEqual(index.lookup("article 412")[0]["reference_number"], "00412")
+        self.assertEqual(index.lookup("winter wikipedias")[0]["reference_number"], "00913")
+        self.assertIn("Possible", index.lookup("orchdi article")[0]["reference_label"])
+        self.assertFalse(any("reference_number" in r for r in index.lookup("article 413")))
+        self.assertIsNone(reference_query('"orchid article"'))
+        self.assertIsNone(reference_query("article index"))
+        self.assertIsNone(reference_query("water orchids"))
+        index.sync(rows[1:])
+        self.assertFalse(any("reference_number" in r for r in index.lookup("412")))
+
+    def test_preferences_respect_reference_tiers(self):
+        from search import Relevance
+        profile = Relevance(self.folder)
+        rows = [dict(source="Plants", heading="Catalog", content="Herbs",
+                     reference_number=str(410+i), reference_rank=rank)
+                for i, rank in enumerate([(0, 0), (1, -11), (1, -10)])]
+        note = dict(source="Diary", heading="Herbs", content="Mint")
+        profile.reward("herbs article", rows[-1], 8)
+        profile.reward("herbs article", note, 12)
+        self.assertEqual(profile.rank("herbs article", [note] + rows), [rows[0], rows[2], rows[1], note])
+
+    def test_folder_references_stay_in_scope(self):
+        from search import FolderEngines, new_child
+        child = new_child(self.folder, "Plants")
+        (child / "Catalog.md").write_text("# Herbs\n01234 | Tarragon\n01234 | Tarragon", encoding="utf8")
+        engines = FolderEngines(self.folder, self.folder.parent / "cache").refresh()
+        self.assertFalse(engines.search(self.folder, "tarragon article", False))
+        hits = engines.search(self.folder, "tarragon article", True)
+        self.assertEqual([r["reference_number"] for r in hits if "reference_number" in r], ["01234"])
+
+    def test_insights_opt_in_gaps_and_choices(self):
+        from search import Relevance
+        profile = Relevance(self.folder)
+        question = "Marigold article"
+        profile.record(question, [], reference=True)
+        self.assertEqual(profile.insights(), (False, []))
+        profile.set_insights(True)
+        rows = [dict(source="Guide", heading=str(i), content="Marigold") for i in range(4)]
+        profile.record(question, rows, reference=True)
+        self.assertEqual(profile.insights()[1][0][3], "Missing reference")
+        rows[0]["reference_number"] = "02147"
+        profile.record(question, rows, reference=True)
+        profile.reward(question, rows[3], 3)
+        profile.reward(question, rows[3], 1)
+        self.assertEqual(profile.insights()[1], [(question, 2, 1, "", 1, 1)])
+        profile.set_insights(False, clear=True)
+        self.assertEqual(profile.insights(), (False, []))
+
+
     def test_scoped_learning_and_changing_preferences(self):
         from search import FolderEngines, new_child
         root = self.folder

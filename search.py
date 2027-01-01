@@ -407,6 +407,97 @@ class NeuralSearch:
             return []
 
 
+REFERENCE_WORDS = frozenset("article articles wiki wikis wikipedia wikipedias reference references ref refs kb".split())
+
+
+@dataclass(frozen=True)
+class ReferenceQuery:
+    topic: str
+    number: str = ""
+
+    def match(self, number, title, summary="", body=""):
+        """Score only real catalog entries. Never fuzzy-match an identifier."""
+        if self.number:
+            if number.lstrip("0") == self.number.lstrip("0"):
+                return (0, 0), "Exact number"
+            return None
+        if not self.topic:
+            return (1, 0), "Reference"
+        keys = set(words(self.topic))
+        title_words = words(title)
+        def forms(text):
+            return {v for t in words(text) for v in word_forms(t)}
+        heading = forms(title)
+        description = forms(summary)
+        def overlap(tokens):
+            return {k for k in keys if any(v in tokens for v in word_forms(k))}
+        direct = overlap(heading)
+        described = overlap(description)
+        covered = direct | described
+        support = 0
+        if covered != keys and body:
+            covered |= overlap(forms(body))
+            # Repeated mentions give a small tie-break for broad topic searches.
+            support = min(2, sum(body.casefold().count(k) for k in covered) // 3)
+        if any(k.isdigit() and k not in covered for k in keys):
+            return None
+        fuzzy = {k for k in keys - covered if len(k) >= 5 and
+                 difflib.get_close_matches(k, title_words, n=1, cutoff=0.78)}
+        if not covered and not fuzzy:
+            return None
+        if len(covered | fuzzy) * 2 < len(keys):
+            return None
+        exact = " ".join(title_words) == self.topic
+        tier = 0 if exact else 1 if direct == keys else 2 if covered == keys else 3
+        score = 7 * len(direct) + 3 * len(described) + len(covered) + 2 * len(fuzzy) + support
+        label = ("Exact title", "Title match", "Suggested · text match", "Possible match")[tier]
+        return (tier, -score, len(title_words) if direct else 0), label
+
+
+def reference_query(query, aliases=()):
+    tokens = words(query)
+    cues = REFERENCE_WORDS.union(aliases)
+    if '"' in query or "index" in tokens or "directory" in tokens:
+        return None
+    attached = re.fullmatch(r"([a-z]+)(\d{3,12})", query.strip().casefold())
+    if attached and attached[1] in cues:
+        return ReferenceQuery("", attached[2])
+    explicit = bool(cues.intersection(tokens)) or bool(re.search(
+        r"(?i)\b(?:knowledge base|kb|document|doc|page|source)\s+(?:id|number|link)\b", query))
+    if not explicit and not re.fullmatch(r"\s*#?\d{3,12}\s*", query):
+        return None
+    skip = cues | STOPWORDS | {"id", "number", "numbers", "link", "links", "which", "show",
+                               "give", "look", "looking", "search", "called", "covers", "use", "using"}
+    cleaned = re.sub(r"(?i)\b(?:knowledge base|wiki pages?|document|doc|page|source)\s+(?:id|number|link)\b", " ", query)
+    topic = [t for t in words(cleaned) if t not in skip]
+    if topic and topic[0] in {"page", "pages"}:
+        topic.pop(0)
+    numbered = re.search(r"\b(?:number|id|" + "|".join(map(re.escape, sorted(cues))) +
+                         r")\s*[:#-]?\s*(\d{3,12})\b", query.casefold())
+    if numbered:
+        return ReferenceQuery("", numbered[1])
+    if len(topic) == 1 and topic[0].isdigit():
+        return ReferenceQuery("", topic[0])
+    return ReferenceQuery(" ".join(topic))
+
+
+def numbered_entries(source, heading, content, aliases):
+    """Recognize labeled identifiers and explicit number | title catalog lines."""
+    labels = "|".join(map(re.escape, sorted(REFERENCE_WORDS.union(aliases))))
+    pattern = rf"(?i)^(?:{labels})[\s_-]*(?:number|id|no\.?)?[\s:#_-]*(\d{{3,12}})\b"
+    for field in (heading, Path(source).stem, content.partition("\n")[0]):
+        found = re.match(pattern, field.strip())
+        if found:
+            title = field[found.end():].strip(" |:-–—") or heading
+            yield found[1], title, content
+            break
+    for line in content.splitlines():
+        entry = re.match(r"^[\s*•-]*(\d{3,12})\s*\|\s*(\S.*)", line)
+        if entry:
+            title, _, detail = entry[2].partition(" — ")
+            yield entry[1], title, detail
+
+
 class Index:
     """One local SQLite file per collection. Call sync with a complete snapshot."""
 
@@ -422,6 +513,9 @@ class Index:
                     heading TEXT, keywords TEXT, content TEXT);
                 CREATE TABLE IF NOT EXISTS labels(
                     doc INTEGER PRIMARY KEY, category TEXT, kind TEXT, priority TEXT);
+                CREATE INDEX IF NOT EXISTS numbered_docs ON docs(id)
+                    WHERE heading GLOB '*[0-9][0-9][0-9]*' OR source GLOB '*[0-9][0-9][0-9]*'
+                    OR content GLOB '*[0-9][0-9][0-9]*';
                 CREATE VIRTUAL TABLE IF NOT EXISTS terms USING fts5(
                     doc UNINDEXED, source, heading, keywords, passage,
                     tokenize='porter unicode61', prefix='2 3 4');
@@ -481,6 +575,27 @@ class Index:
             if added or previous:
                 self.neural.invalidate()
             return added, len(previous)
+
+    def lookup(self, query, limit=30, *, aliases=(), neural=True):
+        """Display references separately from the ordinary passage evidence used by chat."""
+        request = reference_query(query, aliases)
+        if request is None:
+            return self.search(query, limit, neural=neural)
+        best = {}
+        with closing(sqlite3.connect(self.path)) as db:
+            for source, heading, content in db.execute("""SELECT source,heading,content FROM docs
+                    WHERE heading GLOB '*[0-9][0-9][0-9]*' OR source GLOB '*[0-9][0-9][0-9]*'
+                    OR content GLOB '*[0-9][0-9][0-9]*'"""):
+                for number, title, detail in numbered_entries(source, heading, content, aliases):
+                    match = request.match(number, title.split(">")[-1].strip(), title + " " + detail)
+                    if match and (number not in best or match[0] < best[number]["reference_rank"]):
+                        best[number] = dict(source=source, heading=heading, content=content,
+                            reference_number=number, reference_title=title, reference_rank=match[0],
+                            reference_label=match[1])
+        refs = sorted(best.values(), key=lambda row: row["reference_rank"])
+        topic = request.topic or request.number or query
+        notes = self.search(topic, limit, neural=neural)
+        return (refs + notes)[:limit]
 
     def search(self, query, limit=30, *, evidence=False, source=None, pool=False, neural=True):
         terms = list(dict.fromkeys(words(query)))[:16]
@@ -1549,7 +1664,8 @@ def copy_source(source, destination):
 
 class FolderEngines:
     """Keep each directory's direct files in its own index, combining hits at search time."""
-    def __init__(self, root, storage):
+    def __init__(self, root, storage, reference_aliases=()):
+        self.reference_aliases = reference_aliases
         self.root = Path(root).resolve()
         self.storage = Path(storage).resolve()
         self.indexes = {}
@@ -1701,7 +1817,7 @@ class FolderEngines:
         for node, (depth, reference) in self.scope(folder, recursive).items():
             if node not in self.indexes:
                 continue
-            for row in self.indexes[node].search(query, limit, neural=False):
+            for row in self.indexes[node].lookup(query, limit, aliases=self.reference_aliases, neural=False):
                 row.update(folder=node, depth=depth, reference=reference)
                 hits.append(row)
         def priority(row):
@@ -1710,7 +1826,16 @@ class FolderEngines:
         ordered = sorted(hits, key=priority)
         if not query.strip():
             return ordered[:limit]
-        return self.profile(folder, recursive).rank(query, ordered, folder_order=True)[:limit]
+        ranked = self.profile(folder, recursive).rank(query, ordered, folder_order=True)
+        seen = set()
+        unique = []
+        for row in ranked:
+            number = row.get("reference_number")
+            if number and number in seen:
+                continue
+            seen.add(number)
+            unique.append(row)
+        return unique[:limit]
 
     def picture(self, row):
         refs = image_refs(row["content"])
@@ -1941,6 +2066,48 @@ class Relevance:
                 phrase TEXT, result TEXT, points INTEGER, PRIMARY KEY(phrase,result))""")
             db.execute("""CREATE INDEX IF NOT EXISTS related_lookup
                           ON terms_by_query(term,context,phrase,total)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS insight_settings(enabled INTEGER PRIMARY KEY)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS insights(
+                phrase TEXT PRIMARY KEY, question TEXT, searches INTEGER, misses INTEGER,
+                gap TEXT, used INTEGER, lower_pick INTEGER)""")
+        self.pending = {}
+
+    def insights(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            enabled = bool(db.execute("SELECT 1 FROM insight_settings").fetchone())
+            rows = db.execute("""SELECT question, searches, misses, gap, used, lower_pick
+                FROM insights ORDER BY searches DESC, question""").fetchall()
+        return enabled, rows
+
+    def set_insights(self, enabled, *, clear=False):
+        self.pending.clear()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DELETE FROM insight_settings")
+            if enabled:
+                db.execute("INSERT INTO insight_settings VALUES(1)")
+            if clear:
+                db.execute("DELETE FROM insights")
+
+    def record(self, query, rows, *, reference=False):
+        """Record deliberate searches only. Text storage requires a separate opt-in."""
+        if not query.strip():
+            return
+        with closing(sqlite3.connect(self.path)) as db, db:
+            if not db.execute("SELECT 1 FROM insight_settings").fetchone():
+                return
+            phrase = self.phrase(query)
+            gap = ""
+            if reference and not any("reference_number" in r for r in rows):
+                gap = "Missing reference"
+            elif not rows:
+                gap = "No matches"
+            db.execute("""INSERT INTO insights VALUES(?,?,1,?,?,0,0)
+                ON CONFLICT(phrase) DO UPDATE SET searches=searches+1,
+                misses=misses+excluded.misses, gap=excluded.gap""",
+                (phrase, query.strip()[:180], int(bool(gap)), gap))
+            if len(self.pending) >= 32:
+                self.pending.pop(next(iter(self.pending)))
+            self.pending[phrase] = [self.identity(row) for row in rows[:200]]
 
     @staticmethod
     def phrase(query):
@@ -1951,6 +2118,8 @@ class Relevance:
         fields = [row[key] for key in ("source", "heading", "content")]
         if "folder" in row:
             fields.append(str(row["folder"]))
+        if "reference_number" in row and "article" not in row:
+            fields.append(row["reference_number"])
         return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
     @classmethod
@@ -2011,6 +2180,13 @@ class Relevance:
         terms, context = self.features(query)
         phrase = self.phrase(query)
         with closing(sqlite3.connect(self.path, timeout=0.2)) as db, db:
+            positions = self.pending.get(phrase, [])
+            if self.identity(row) in positions:
+                position = positions.index(self.identity(row))
+                db.execute("""UPDATE insights SET used=used+1, lower_pick=lower_pick+?
+                           WHERE phrase=? AND EXISTS(SELECT 1 FROM insight_settings)""",
+                           (int(position >= 3), phrase))
+                self.pending.pop(phrase, None)
             # Competing selections for this exact query gradually replace older preferences.
             db.execute("UPDATE boosts SET points=max(0,points-?) WHERE phrase=? AND result!=?",
                        (points * 0.35, phrase, self.identity(row)))
@@ -2049,7 +2225,7 @@ class Relevance:
                     weight = shared / (total + len(terms))
                     for result, points in db.execute("SELECT result,points FROM boosts WHERE phrase=?", (phrase,)):
                         scores[result] = max(scores.get(result, 0), points * weight)
-        if not scores and not any("name_priority" in row or "priority" in row for row in rows):
+        if not scores and not any("name_priority" in row or "priority" in row or "reference_rank" in row for row in rows):
             return rows
 
         def position(pair):
@@ -2062,7 +2238,14 @@ class Relevance:
             # Priority can break close matches without displacing a named document.
             offset = {"High": -1.25, "Low": 1.25}.get(row.get("priority"), 0)
             return row.get("name_priority", 3), index + offset - scores.get(identity, 0) * 0.6
-        return [row for _, row in sorted(enumerate(rows), key=position)]
+        ordered = [row for _, row in sorted(enumerate(rows), key=position)]
+        if any("reference_rank" in row for row in rows):
+            def reference_order(row):
+                tier, score, *rest = row.get("reference_rank", (99, 0))
+                bonus = scores.get(self.identity(row), 0) if tier < 99 else 0
+                return (tier, score - bonus, *rest)
+            ordered.sort(key=reference_order)
+        return ordered
 
     def evidence(self, question, lookup, limit=5, *, offline=False, scoped=False):
         """Rank matching passages before trimming the context sent to either model."""

@@ -10,6 +10,29 @@ entirely offline. Results take you to a specific section or spreadsheet row.
 Echo Core can extract answers directly from your library. Local and online
 language models are optional.
 
+## Find a reference first
+
+Search for **orchid article**, **orchid wiki** or **reference 412** to show
+numbered references before ordinary notes. Click **Copy** beside the number
+to use it in another catalog. Leading zeros survive copying. A direct
+number lookup ignores zero padding and never guesses a different number.
+Suggested matches use saved wording or spelling similarity. Verify the
+original before relying on a suggestion.
+
+Give a document a heading such as `Article 00412 Orchid pots` or add one
+line per entry to a text catalog, such as `00412 | Orchid pots — Clay containers`.
+Refresh after editing. Folder results respect the current scope. Quoted
+phrases and index searches keep ordinary search behavior.
+
+**Insights** is off by default. Enabling it stores up to 180 characters
+of each submitted query in plain text in that scope's local database.
+Avoid sensitive queries. Review frequent searches, first selections below
+the top three and missing references. A repeat search that finds the
+reference clears its gap while preserving past counts. These signals
+measure search behavior and cannot establish answer accuracy.
+Turning tracking off pauses collection. Clear history removes the Insights
+records and leaves ranking preferences intact.
+
 ## Search Indexer
 
 Open **Search Indexer** for offline folder search. Use **Open folder** to
