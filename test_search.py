@@ -858,6 +858,28 @@ class IndexTests(unittest.TestCase):
             toolbar.paste_search()
         self.assertEqual(app.query.get(), "mint leaves")
 
+    def test_tray_uses_and_releases_application_icon(self):
+        from unittest.mock import MagicMock
+        from deskindex import NotificationIcon, set_application_icon
+        root = MagicMock()
+        set_application_icon(root, self.folder / "garden.ico")
+        root.iconbitmap.assert_called_once_with(default=root.tray_icon_path)
+        gui, api, constants = MagicMock(), MagicMock(), MagicMock()
+        gui.LoadImage.return_value = 101
+        api.GetSystemMetrics.return_value = 20
+        with patch.dict("sys.modules", win32gui=gui, win32api=api, win32con=constants):
+            tray = NotificationIcon("Garden", 202, root.tray_icon_path)
+            tray.loop()
+            self.assertIsNone(tray.error)
+            gui.LoadImage.assert_called_once_with(0, root.tray_icon_path, constants.IMAGE_ICON,
+                                                  20, 20, constants.LR_LOADFROMFILE)
+            self.assertEqual(tray.data[4], 101)
+            gui.DestroyIcon.assert_called_once_with(101)
+            fallback = NotificationIcon("Garden", 202)
+            fallback.loop()
+            self.assertEqual(fallback.data[4], 202)
+            gui.DestroyIcon.assert_called_once_with(101)
+
     def test_tray_defaults_and_failure(self):
         import tkinter as tk
         from deskindex import TrayControl

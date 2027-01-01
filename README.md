@@ -25,6 +25,9 @@ providers. **Help** includes the guide and keyboard shortcuts.
 
 ### Windows notification area
 
+To use your own icon for the window and tray, place a multi-size
+`deskindex.ico` beside `deskindex.py` before launching the application.
+
 With `pywin32` installed, **Options** has two independent preferences per
 library. **Minimize to system tray** hides the window on minimize.
 **Keep running in tray when closed** hides it on close. Both start off.

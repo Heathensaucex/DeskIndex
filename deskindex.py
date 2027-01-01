@@ -2205,11 +2205,19 @@ class ResultCards:
                 return
 
 
+def set_application_icon(root, path):
+    """Tk's default icon may not be available through the native window handle."""
+    path = str(Path(path).resolve())
+    root.iconbitmap(default=path)
+    root.tray_icon_path = path
+
+
 class NotificationIcon:
     """Run the Windows message loop separately. Only the Tk thread touches widgets."""
-    def __init__(self, title, icon):
+    def __init__(self, title, icon, path=None):
         from queue import SimpleQueue
         self.title, self.icon = title, icon
+        self.path = path
         self.events = SimpleQueue()
         self.ready = threading.Event()
         self.stopped = threading.Event()
@@ -2233,12 +2241,20 @@ class NotificationIcon:
         window.lpfnWndProc = {callback: self.click, c.WM_CLOSE: self.quit,
                               gui.RegisterWindowMessage("TaskbarCreated"): self.restart}
         registered = added = False
+        owned_icon = None
         try:
+            if self.path:
+                try:
+                    owned_icon = gui.LoadImage(0, self.path, c.IMAGE_ICON,
+                        win32api.GetSystemMetrics(c.SM_CXSMICON), win32api.GetSystemMetrics(c.SM_CYSMICON),
+                        c.LR_LOADFROMFILE)
+                except gui.error:
+                    pass
             gui.RegisterClass(window)
             registered = True
             self.hwnd = gui.CreateWindow(window.lpszClassName, "", 0, 0, 0, 0, 0, 0, 0, instance, None)
             self.data = (self.hwnd, 1, gui.NIF_ICON | gui.NIF_TIP | gui.NIF_MESSAGE,
-                         callback, self.icon or gui.LoadIcon(0, c.IDI_APPLICATION), self.title[:63])
+                         callback, owned_icon or self.icon or gui.LoadIcon(0, c.IDI_APPLICATION), self.title[:63])
             gui.Shell_NotifyIcon(gui.NIM_ADD, self.data)
             added = True
             self.ready.set()
@@ -2255,6 +2271,9 @@ class NotificationIcon:
                     gui.Shell_NotifyIcon(gui.NIM_DELETE, (self.hwnd, 1))
                 except gui.error:
                     pass
+            # Only the handle loaded from disk belongs to this worker.
+            if owned_icon:
+                gui.DestroyIcon(owned_icon)
             if self.hwnd:
                 gui.DestroyWindow(self.hwnd)
             if registered:
@@ -2284,7 +2303,11 @@ class NotificationIcon:
             try:
                 for i, label in enumerate(("Open DeskIndex", "Quick search", "Exit"), 1):
                     gui.AppendMenu(menu, c.MF_STRING, i, label)
-                gui.SetForegroundWindow(hwnd)
+                try:
+                    gui.SetForegroundWindow(hwnd)
+                except gui.error:
+                    # Windows can deny foreground activation while the menu is still usable.
+                    pass
                 x, y = gui.GetCursorPos()
                 chosen = gui.TrackPopupMenu(menu, c.TPM_RETURNCMD | c.TPM_RIGHTBUTTON, x, y, 0, hwnd, None)
                 if chosen:
@@ -2352,8 +2375,11 @@ class TrayControl:
     def register(self):
         import win32gui as gui, win32con as c
         owner = gui.GetParent(self.root.winfo_id())
-        icon = gui.SendMessage(owner, c.WM_GETICON, 0, 0) if owner else 0
-        self.icon = NotificationIcon(self.root.title(), icon)
+        icon = 0
+        if owner:
+            icon = (gui.SendMessage(owner, c.WM_GETICON, c.ICON_SMALL, 0)
+                    or gui.SendMessage(owner, c.WM_GETICON, c.ICON_BIG, 0))
+        self.icon = NotificationIcon(self.root.title(), icon, getattr(self.root, "tray_icon_path", None))
         self.icon.start()
         self.timer = self.root.after(100, self.poll)
 
@@ -3135,6 +3161,9 @@ class DeskIndex:
 if __name__ == "__main__":
     window = tk.Tk()
     try:
+        icon_path = Path(__file__).with_suffix(".ico")
+        if icon_path.is_file():
+            set_application_icon(window, icon_path)
         name = sys.argv[2] if sys.argv[1:2] == ["--library"] and len(sys.argv) == 3 else "Default"
         DeskIndex(window, library_root(Path.home() / ".deskindex", name) / "notes", name)
     except (ValueError, OSError, sqlite3.Error) as error:
