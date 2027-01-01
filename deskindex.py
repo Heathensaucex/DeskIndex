@@ -104,9 +104,9 @@ class NeuralController:
         poll()
 
 
-def show_coverage(parent, report):
+def show_coverage(parent, report, title="Import coverage"):
     window = tk.Toplevel(parent)
-    window.title("Import coverage")
+    window.title(title)
     box = scrolledtext.ScrolledText(window, width=82, height=22, wrap="word",
                                    bg=PANEL, fg=TEXT, padx=14, pady=12)
     box.pack(fill="both", expand=True)
@@ -430,6 +430,15 @@ def search_coach(parent, question, hits, learning, refresh, finder=None):
     box.pack(fill="both", expand=True)
     choices = hits[:10]
     box.insert("end", question + "\n\n" + "\n".join(f"{i}. {r['heading']}" for i, r in enumerate(choices, 1)))
+    examples = learning.journal.examples()
+    if examples:
+        def include():
+            box.insert("end", "\n\nExamples of preferred answers for ranking only\n" +
+                       "\n".join(q + "\n" + a[:800] for q, a in examples[:3]))
+            box.see("end")
+            add.pack_forget()
+        add = ttk.Button(window, text="Add recent AI examples to review before sending", command=include)
+        add.pack()
     action = ttk.Button(window, text="Send reviewed text to ChatGPT…")
     action.pack(pady=8)
     queue = SimpleQueue()
@@ -510,18 +519,32 @@ def show_help(parent, *, extra=""):
     text.tag_configure("title", foreground=MINT, font=("Segoe UI", 15, "bold"), spacing1=12)
     def section(label, title, body):
         mark = text.index("end-1c")
+        slot = len(bar.winfo_children())
         tk.Button(bar, text=label, bg=PANEL, fg=TEXT, relief="flat", padx=7,
-                  command=lambda: text.yview(mark)).pack(side="left", padx=2)
+                  command=lambda: text.yview(mark)).grid(row=slot//5, column=slot%5, padx=2, pady=2, sticky="ew")
         text.insert("end", title+"\n", "title")
         text.insert("end", body.strip()+"\n\n")
     section("Start", "TLDR • Search a folder in a minute", """
 1. Open Search Indexer. Click Open folder to see your starting folder in the file manager, or Choose root to use an existing folder.
 2. Put important guides at the top. Use New folder for less important material. Add files copies documents into the selected folder.
-3. Click Refresh after changes made outside the app. Select the top row for everything or a folder for just its own files and links.
+3. Leave Monitor on or click Refresh after changes. Select the top row for everything or a folder for just its own files and links.
 4. Type a phrase and press Enter. Select a match to read the text and see its picture. Double-click to open the original.
 5. Use Save excerpt to keep only useful text. Use Copy files to folder to keep entire files. Both leave the source in place.
 
+Press Ctrl+Shift+Space on Windows or use Quick search. Search here checks only the selected folder's own files, or the active library if the folder browser is closed. Enter starts the search. All folders then searches the whole configured tree and its links. Double-click to copy. Escape closes the floating window.
+
 Already imported notes? Use the main search field. Enter searches offline. Ctrl+Enter asks online Echo. The folder browser has its own offline search.
+""")
+    section("Editing", "Keep control of your answers and files", """
+Use Edit search to save your preferred answer. Insert result gives you a starting point. Save a locked version to show only that answer and bypass AI. Unlock it before changes. Select an earlier version and save to restore. Save empty text to reset. Spelling matters, capitalization and repeated spaces do not. Library, direct folder and subfolder-inclusive searches keep separate preferences.
+
+Use as local AI example lets offline answers refer to that version on similar questions. Cloud cleanup never receives these examples. You can deliberately add examples to a ChatGPT advice preview and edit it before sending.
+
+In Search Indexer use New note to write your own source. Select a file and Edit index to correct a section heading, keywords or text. Compare with source shows differences. The top list selects snapshots of the whole file. Selecting another snapshot discards unsaved changes. Save version makes the selected copy active. Use current source resets manual edits. Folder edits leave original files and separate library copies alone. Local history retains text, including past versions. Keep backups of original files and pictures separately.
+
+Related looks for numbered references, references back to a document and shared title words. Missing references are missing in this scope. Conflicts, prerequisites and exceptions are guesses. Verify the actual instructions.
+
+Monitor checks for changes about every seven seconds while the app is running. Disable it for manual refresh. Auto cloud cleanup is off by default. Enable it only for an approved folder. New and changed files directly inside it can send all extracted text, including screenshot text, to OpenAI automatically. Cleanup can remove clutter and add keywords. Review the result and restore the source if needed. Stop it in the folder or in Quick search. Closing the folder window leaves it running until you stop it, change roots or exit. A sent request cannot be recalled.
 """)
     section("References", "Find a number and review search gaps", """
 Try orchid article, orchid wiki or a reference number. Click Copy beside a number to paste it elsewhere. A title match uses the saved heading. Suggested or possible matches can come from descriptions, body text or similar spelling. Verify them in the original source. Numbers are matched exactly, ignoring leading zeros. An index entry alone is not a procedure.
@@ -600,12 +623,488 @@ No results? Clear the search, check the root path and selected folder, enable In
     window.bind("<Escape>", lambda e: window.destroy())
 
 
+def hotkey_worker(stop, events):
+    """Register a thread-owned Windows shortcut without intercepting other keystrokes."""
+    import ctypes
+    from ctypes import wintypes
+    user = ctypes.windll.user32
+    if not user.RegisterHotKey(None, 1, 0x4000 | 0x0002 | 0x0004, 0x20):
+        events.put("Shortcut unavailable. Use Quick search.")
+        return
+    try:
+        message = wintypes.MSG()
+        while not stop.wait(0.08):
+            if user.PeekMessageW(ctypes.byref(message), None, 0x312, 0x312, 1):
+                events.put("quick")
+    finally:
+        user.UnregisterHotKey(None, 1)
+
+
+class SearchHub:
+    """One background scanner and one quick search surface per application."""
+    def __init__(self, parent, home, library, lookup, profile, aliases=(), finder=None):
+        from queue import SimpleQueue
+        self.parent, self.library, self.lookup, self.profile = parent, library, lookup, profile
+        self.aliases, self.finder = aliases, finder
+        self.storage = home / ".folder-index"
+        self.storage.mkdir(exist_ok=True)
+        self.setting = self.storage / "root.txt"
+        self.root = Path(self.setting.read_text(encoding="utf8")) if self.setting.exists() else home / "Search Indexer"
+        if not self.setting.exists():
+            self.root.mkdir(exist_ok=True)
+        self.stop = threading.Event()
+        self.events = SimpleQueue()
+        self.cloud = {}
+        self.jobs = SimpleQueue()
+        self.compiling = False
+        self.engine = self.browser = self.popup = None
+        self.busy = self.again = False
+        self.monitor = tk.BooleanVar(parent, not (self.storage / "manual").exists())
+        self.notice = tk.StringVar(parent, "Ctrl+Shift+Space" if sys.platform == "win32" else "Quick search")
+        parent.search_hub = self
+        if sys.platform == "win32":
+            threading.Thread(target=hotkey_worker, args=(self.stop, self.events), daemon=True).start()
+        else:
+            parent.bind("<Control-Shift-space>", lambda event: self.quick(), add="+")
+        parent.bind("<Destroy>", self.close, add="+")
+        self.timer = parent.after(120, self.poll)
+        self.watcher = parent.after(7000, self.watch)
+        if self.monitor.get():
+            self.scan()
+
+    def close(self, event):
+        if event.widget == self.parent:
+            self.stop.set()
+            self.cloud.clear()
+            self.parent.after_cancel(self.timer)
+            self.parent.after_cancel(self.watcher)
+
+    def toggle(self):
+        marker = self.storage / "manual"
+        if self.monitor.get():
+            marker.unlink(missing_ok=True)
+            self.scan()
+        else:
+            marker.touch()
+
+    def active(self):
+        return self.browser and self.browser.window.winfo_exists()
+
+    def watch(self):
+        if self.monitor.get() and not self.busy:
+            self.scan(background=True)
+        self.watcher = self.parent.after(7000, self.watch)
+
+    def scan(self, browser=None, background=False):
+        if browser:
+            self.browser = browser
+            if browser.root != self.root:
+                self.cloud.clear()
+                self.root = browser.root
+            browser.busy = True
+            for button in browser.buttons:
+                button.configure(state="disabled")
+            browser.status.set("Refreshing index…")
+        if self.busy:
+            self.again = True
+            return
+        self.busy = True
+        engine = search.FolderEngines(self.root, self.storage, self.aliases)
+        old = self.engine
+        def worker():
+            try:
+                if background and old and old.unchanged():
+                    self.events.put(None)
+                    return
+                engine.refresh()
+                self.events.put(engine)
+            except Exception as error:
+                self.events.put(error)
+                self.events.put(None)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def poll(self):
+        while not self.events.empty():
+            event = self.events.get()
+            if isinstance(event, Exception):
+                if self.engine and self.root != self.engine.root and not self.again:
+                    self.root = self.engine.root
+                    if self.active():
+                        self.browser.root = self.browser.folder = self.root
+                        self.browser.populate()
+                event = "Refresh failed. " + str(event)
+            if isinstance(event, str):
+                if event == "complete":
+                    self.compiling = False
+                elif event == "quick":
+                    self.quick()
+                elif event == "refresh":
+                    self.scan()
+                else:
+                    self.notice.set(event)
+                    if self.active():
+                        self.browser.status.set(event)
+                continue
+            self.busy = False
+            if event and event.root == self.root.resolve():
+                self.engine = event
+                self.setting.write_text(str(self.root), encoding="utf8")
+                if self.active():
+                    b = self.browser
+                    b.engine = event
+                    b.busy = False
+                    b.populate()
+                for folder, name, revision in event.changed:
+                    if folder in self.cloud:
+                        self.jobs.put((event, folder, name, revision, self.cloud[folder]))
+            if self.again:
+                self.again = False
+                self.scan(self.browser if self.active() else None)
+            elif self.active():
+                self.browser.busy = False
+                for button in self.browser.buttons:
+                    button.configure(state="normal")
+        if not self.compiling and not self.jobs.empty():
+            self.compiling = True
+            self.compile(*self.jobs.get())
+        self.timer = self.parent.after(120, self.poll)
+
+    def cloud_option(self, browser):
+        folder = browser.folder
+        if folder in self.cloud:
+            self.cloud.pop(folder)
+            browser.cloud_label()
+            browser.status.set("Cloud cleanup off for this folder.")
+            return
+        if self.busy or not self.engine or folder not in self.engine.counts:
+            browser.status.set("Wait for refresh to finish before enabling cleanup.")
+            return
+        if messagebox.askyesno("Automatic cloud cleanup", f"{folder}\n\nSend extracted text from NEW and CHANGED "
+                "files directly in this folder to OpenAI through Codex automatically until disabled or the app closes? "
+                "This includes screenshot text and may contain private details. No subfolders or images. "
+                "Enable only for material you have permission to share. Local versions are kept.",
+                default="no", parent=browser.window):
+            self.cloud[folder] = object()
+            browser.status.set("Automatic cloud cleanup enabled for this folder this session.")
+        browser.cloud_label()
+
+    def compile(self, engine, folder, name, revision, grant):
+        def worker():
+            try:
+                journal = search.Journal(engine.indexes[folder].path)
+                key = "edit:" + name
+                old = journal.latest(key)
+                raw = journal.latest("raw:" + name)
+                if ((old["origin"] == "Manual" and old["body"]) or raw["id"] != revision or self.cloud.get(folder) is not grant or
+                        not engine.allowed(folder) or folder.resolve() != folder):
+                    return
+                client = self.finder() if self.finder else None
+                if self.cloud.get(folder) is not grant:
+                    return
+                sections = json.loads(raw["body"])
+                if any(r.get("review") for r in sections):
+                    self.events.put("Unreadable source skipped. Check Scan report.")
+                    return
+                cleaned = search.compile_extraction(sections, client)
+                if self.cloud.get(folder) is grant and journal.latest("raw:" + name)["id"] == revision:
+                    journal.save(key, json.dumps(cleaned), old["id"], origin="Cloud")
+                    self.events.put("refresh")
+            except Exception:
+                self.events.put("Cloud cleanup skipped. Review the local extraction.")
+            finally:
+                self.events.put("complete")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def quick(self):
+        if self.popup and self.popup.winfo_exists():
+            self.popup.destroy()
+        if not self.engine and not self.busy:
+            self.scan()
+        b = self.browser if self.active() else None
+        folder = b.folder if b else None
+        self.popup = quick_window(self, folder)
+
+
+def quick_window(hub, folder):
+    from tkinter import ttk
+    w = tk.Toplevel(hub.parent)
+    w.title("Quick search")
+    w.configure(bg=BG, padx=14, pady=12)
+    w.attributes("-topmost", True)
+    w.geometry("820x495")
+    w.bind("<Escape>", lambda event: w.destroy())
+    status = tk.StringVar(w, "Current folder  ·  " + str(folder or hub.library))
+    tk.Label(w, textvariable=status, fg=MINT, bg=BG, anchor="w").pack(fill="x")
+    if hub.cloud:
+        def revoke():
+            hub.cloud.clear()
+            if hub.active():
+                hub.browser.cloud_label()
+            stop.destroy()
+        stop = ttk.Button(w, text=f"Stop cloud cleanup for all {len(hub.cloud)} folders", command=revoke)
+        stop.pack(anchor="w")
+    bar = tk.Frame(w, bg=BG)
+    bar.pack(fill="x", pady=8)
+    entry = tk.Entry(bar, bg=PANEL, fg=TEXT, insertbackground=MINT, font=("Segoe UI", 13))
+    entry.pack(side="left", fill="x", expand=True, ipady=5)
+    choices = tk.Listbox(w, height=8, bg=PANEL, fg=TEXT, selectbackground=MINT,
+                         selectforeground=BG, exportselection=False, font=("Segoe UI", 11))
+    choices.pack(fill="x")
+    box = scrolledtext.ScrolledText(w, height=8, wrap="word", bg=BG, fg=TEXT, padx=8, pady=8)
+    box.pack(fill="both", expand=True, pady=6)
+    hits = []
+    state = {}
+
+    def preview(event=None):
+        box.configure(state="normal")
+        box.delete("1.0", "end")
+        if choices.curselection():
+            row = hits[choices.curselection()[0]]
+            if row.get("reference_number"):
+                reference_line(box, row, 0, reward=lambda: credit(row))
+            box.insert("end", str(row.get("folder", "")) + "  " + row["source"] + "\n\n" + row["content"])
+        elif state.get("query"):
+            box.insert("end", "No matches. Try All folders or a shorter search.")
+        box.configure(state="disabled")
+
+    def credit(row):
+        if state.get("profile") and not row.get("curated"):
+            state["profile"].reward(state["query"], row, 4)
+
+    def copy(event=None):
+        if choices.curselection():
+            row = hits[choices.curselection()[0]]
+            w.clipboard_clear()
+            w.clipboard_append(row.get("reference_number") or row["content"])
+            credit(row)
+            status.set("Copied number" if row.get("reference_number") else "Copied text")
+
+    def run(global_scope=False):
+        query = entry.get().strip()
+        if not query:
+            return
+        engine = hub.engine
+        if (folder or global_scope) and (not engine or engine.root != hub.root.resolve()):
+            status.set("Index unavailable. Open Search Indexer and refresh.")
+            return
+        if global_scope:
+            profile = engine.profile(engine.root, True)
+            rows = engine.search(engine.root, query, True, 150)
+            label = "All folders and links under " + str(engine.root)
+            if not folder and hub.library.resolve() not in engine.counts and not any(r.get("locked") for r in rows):
+                rows.extend(hub.lookup(query))
+                label += " + current library"
+        elif folder:
+            if folder not in engine.counts:
+                status.set("Folder unavailable. Refresh Search Indexer.")
+                return
+            profile = engine.profile(folder, False)
+            rows = engine.search(folder, query, False, 150, direct=True)
+            label = str(folder)
+        else:
+            profile = hub.profile
+            rows = profile.curate(query, hub.lookup(query))
+            label = str(hub.library)
+        state.update(query=query, profile=profile, wide=global_scope)
+        hits[:] = rows
+        choices.delete(0, "end")
+        for row in rows:
+            title = row.get("reference_title", row["heading"])
+            choices.insert("end", (row.get("reference_number", "") + "  " + title).strip())
+        if hits:
+            choices.selection_set(0)
+        status.set(f"{len(hits)} results  ·  {label}")
+        wide.configure(state="normal")
+        edit.configure(state="normal")
+        preview()
+
+    def edit_answer():
+        if entry.get().strip() != state["query"]:
+            run(state["wide"])
+        if entry.get().strip() == state["query"]:
+            index = choices.curselection()[0] if choices.curselection() else 0
+            answer_editor(w, state["profile"], state["query"], lambda: run(state["wide"]),
+                          hits[index]["content"] if hits else "")
+    ttk.Button(bar, text="Search here", command=run).pack(side="left", padx=4)
+    wide = ttk.Button(bar, text="All folders", command=lambda: run(True), state="disabled")
+    wide.pack(side="left")
+    edit = ttk.Button(bar, text="Edit search", command=edit_answer, state="disabled")
+    edit.pack(side="left", padx=4)
+    ttk.Button(bar, text="Copy number / text", command=copy).pack(side="left")
+    entry.bind("<Return>", lambda event: run())
+    choices.bind("<<ListboxSelect>>", preview)
+    choices.bind("<Double-1>", copy)
+    choices.bind("<Return>", copy)
+    entry.bind("<Down>", lambda event: choices.focus_set())
+    w.lift()
+    entry.focus_force()
+    return w
+
+
+def answer_editor(parent, profile, query, refresh, seed=""):
+    from tkinter import ttk
+    if not query.strip():
+        messagebox.showinfo("Edit search", "Enter the search you want to customize first.", parent=parent)
+        return
+    journal = profile.journal
+    key = profile.query_key(query)
+    current = journal.latest(key)
+    history = journal.history(key)
+    w = tk.Toplevel(parent)
+    w.title("Edit search")
+    w.transient(parent)
+    w.configure(bg=BG, padx=14, pady=14)
+    tk.Label(w, text=query, bg=BG, fg=MINT, wraplength=600, font=("Segoe UI", 13)).pack(anchor="w")
+    tk.Label(w, text="Exact wording in this scope. A locked answer replaces all results and bypasses AI. "
+             "Unlock separately to change it. Clear the text and save to return to ordinary search.",
+             wraplength=600, justify="left", bg=BG, fg=TEXT).pack(anchor="w", pady=8)
+    versions = ttk.Combobox(w, state="readonly", width=65,
+        values=[f"{r['saved']}   #{r['id']}   {'Locked' if r['locked'] else 'Editable'}" for r in history])
+    versions.pack(fill="x")
+    box = scrolledtext.ScrolledText(w, width=72, height=17, wrap="word", font=("Segoe UI", 11))
+    box.pack(fill="both", expand=True, pady=8)
+    box.insert("end", current["body"])
+    def restore(event):
+        box.delete("1.0", "end")
+        box.insert("end", history[versions.current()]["body"])
+    versions.bind("<<ComboboxSelected>>", restore)
+    locked = tk.BooleanVar(w, bool(current["locked"]))
+    learn = tk.BooleanVar(w, (query, current["body"]) in journal.examples())
+    def save():
+        text = box.get("1.0", "end-1c").strip()
+        if not text and locked.get():
+            return
+        try:
+            journal.save(key, text, current["id"], locked=locked.get() and not current["locked"],
+                         unlock=bool(current["locked"]), example=query if learn.get() else "")
+        except (ValueError, sqlite3.Error) as error:
+            messagebox.showerror("Cannot save", str(error), parent=w)
+            return
+        w.destroy()
+        refresh()
+    if current["locked"]:
+        box.configure(state="disabled")
+        versions.configure(state="disabled")
+        ttk.Button(w, text="Unlock this answer", command=save).pack(side="left")
+    else:
+        if seed and not current["body"]:
+            def use_result():
+                box.insert("end", seed)
+                use.configure(state="disabled")
+            use = ttk.Button(w, text="Insert result", command=use_result)
+            use.pack(side="left")
+        ttk.Checkbutton(w, text="Lock this answer", variable=locked).pack(side="left")
+        ttk.Checkbutton(w, text="Use as local AI example", variable=learn).pack(side="left", padx=4)
+        ttk.Button(w, text="Save version", command=save).pack(side="right")
+
+
+def source_editor(browser):
+    from tkinter import ttk
+    rows = browser.selected()
+    if not rows or rows[0].get("curated"):
+        browser.status.set("Select a file result to edit its index entry.")
+        return
+    selected = rows[0]
+    name = selected["source"]
+    journal = search.Journal(browser.engine.indexes[selected["folder"]].path)
+    key = "edit:" + name
+    current = journal.latest(key)
+    raw = journal.latest("raw:" + name)
+    if not raw["id"]:
+        return
+    history = sorted(journal.history(key) + journal.history("raw:" + name),
+                     key=lambda r: -r["id"])
+    history = [r for r in history if r["body"]]
+    w = tk.Toplevel(browser.window)
+    w.title("Edit index • " + name)
+    w.configure(bg=BG, padx=14, pady=12)
+    tk.Label(w, text="Only the searchable copy changes. Choose a snapshot to restore the entire file, "
+             "then save. Manual versions stay active when the original changes.",
+             bg=BG, fg=TEXT, wraplength=660, justify="left").pack(anchor="w", pady=6)
+    version = ttk.Combobox(w, state="readonly", width=75,
+        values=[f"{r['origin']}  ·  {r['saved']}  ·  #{r['id']}" for r in history])
+    version.pack(fill="x")
+    section = ttk.Combobox(w, state="readonly")
+    section.pack(fill="x", pady=6)
+    title = tk.Entry(w, font=("Segoe UI", 12))
+    title.pack(fill="x")
+    keywords = tk.Entry(w)
+    tk.Label(w, text="Search keywords", bg=BG, fg=MINT).pack(anchor="w")
+    keywords.pack(fill="x")
+    box = scrolledtext.ScrolledText(w, height=17, width=78, wrap="word")
+    box.pack(fill="both", expand=True, pady=8)
+    active = []
+    position = None
+
+    def capture():
+        if position is not None:
+            active[position].update(heading=title.get().strip(), keywords=keywords.get().strip(),
+                                    content=box.get("1.0", "end-1c"))
+
+    def display(event=None):
+        nonlocal position
+        capture()
+        position = section.current()
+        row = active[position]
+        for field, value in ((title, row["heading"]), (keywords, row.get("keywords", ""))):
+            field.delete(0, "end")
+            field.insert(0, value)
+        box.delete("1.0", "end")
+        box.insert("end", row["content"])
+
+    def load(event=None):
+        nonlocal position
+        position = None
+        active[:] = json.loads(history[version.current()]["body"])
+        section.configure(values=[r["heading"] for r in active])
+        section.current(next((i for i, r in enumerate(active) if r["heading"] == selected["heading"]), 0))
+        display()
+
+    def save(reset=False):
+        capture()
+        if not reset and any(not r["heading"] or not r["content"].strip() for r in active):
+            messagebox.showerror("Empty section", "Each section needs a title and text.", parent=w)
+            return
+        try:
+            if journal.latest("raw:" + name)["id"] != raw["id"]:
+                raise ValueError("Source changed. Reopen the editor to compare.")
+            journal.save(key, "" if reset else json.dumps(active), current["id"])
+        except (ValueError, sqlite3.Error) as error:
+            messagebox.showerror("Cannot save", str(error), parent=w)
+            return
+        w.destroy()
+        browser.rebuild()
+
+    def compare():
+        capture()
+        def readable(rows):
+            return "\n".join(r["heading"] + "\n" + r.get("keywords", "") + "\n" + r["content"] for r in rows)
+        show_coverage(w, search.changes(readable(active), readable(json.loads(raw["body"]))), "Compare with source")
+
+    version.bind("<<ComboboxSelected>>", load)
+    section.bind("<<ComboboxSelected>>", display)
+    version.current(history.index(current) if current["body"] and
+                    (current["origin"] != "Cloud" or current["id"] > raw["id"]) else history.index(raw))
+    load()
+    ttk.Button(w, text="Compare with source", command=compare).pack(side="left")
+    ttk.Button(w, text="Use current source", command=lambda: save(True)).pack(side="left", padx=5)
+    ttk.Button(w, text="Save version", command=save).pack(side="right")
+
+
+
 class FolderBrowser:
     """A separate offline search surface. Library chat never reads these indexes."""
     def __init__(self, parent, home, library, refresh_library, extra="", finder=None, reference_aliases=()):
         from tkinter import ttk
         self.reference_aliases = reference_aliases
         self.home, self.library, self.refresh_library = home, library, refresh_library
+        self.hub = getattr(parent, "search_hub", None)
+        if not self.hub:
+            self.hub = SearchHub(parent, home, library, lambda q: [], Relevance(home), reference_aliases, finder)
+        if self.hub.active():
+            self.hub.browser.window.deiconify()
+            self.hub.browser.window.lift()
+            return
         self.finder = finder
         self.last_query = ""
         self.credited = {}
@@ -643,6 +1142,17 @@ class FolderBrowser:
         action(header, "Open folder", lambda: self.open_path(self.folder))
         action(header, "Refresh", self.rebuild)
         action(header, "Help", lambda: show_help(w, extra=extra), "right")
+        tools = tk.Frame(w, bg=BG)
+        tools.pack(fill="x", pady=(6, 0))
+        action(tools, "Quick search", self.hub.quick)
+        action(tools, "Edit search", self.edit_search)
+        action(tools, "Edit index", lambda: source_editor(self))
+        action(tools, "New note", lambda: self.excerpt(True))
+        action(tools, "Related", self.related)
+        action(tools, "Auto cloud cleanup…", lambda: self.hub.cloud_option(self), "right")
+        self.cloud_button = self.buttons[-1]
+        ttk.Checkbutton(tools, text="Monitor", variable=self.hub.monitor,
+                        command=self.hub.toggle).pack(side="right", padx=6)
         tk.Label(w, textvariable=self.location, bg=BG, fg=MINT, anchor="w").pack(fill="x", pady=6)
         line = tk.Frame(w, bg=BG)
         line.pack(fill="x", pady=(0, 10))
@@ -695,44 +1205,65 @@ class FolderBrowser:
         self.rebuild()
 
     def rebuild(self):
-        from queue import SimpleQueue
-        if self.busy:
+        self.hub.scan(self)
+
+    def cloud_label(self):
+        enabled = self.folder in self.hub.cloud
+        self.cloud_button.configure(text="Stop cloud cleanup" if enabled else "Auto cloud cleanup…")
+
+    def related(self):
+        chosen = self.selected()
+        if not chosen:
+            self.status.set("Select a result to see related documents.")
             return
-        self.busy = True
-        for button in self.buttons:
-            button.configure(state="disabled")
-        self.location.set(str(self.root))
-        self.status.set("Checking for new and changed files…")
-        replies = SimpleQueue()
-        engine = search.FolderEngines(self.root, self.storage, self.reference_aliases)
-        def worker():
-            try:
-                replies.put(engine.refresh(replies.put))
-            except Exception as error:
-                replies.put(error)
-        def poll():
-            while not replies.empty():
-                result = replies.get()
-                if isinstance(result, str):
-                    self.status.set("Reading " + result)
-                    continue
-                self.busy = False
-                for button in self.buttons:
-                    button.configure(state="normal")
-                if isinstance(result, Exception):
-                    self.status.set(str(result))
-                    if self.engine:
-                        self.root = self.engine.root
-                        self.folder = self.root
-                        self.location.set(str(self.root))
-                    return
-                self.engine = result
-                self.setting.write_text(str(self.root), encoding="utf-8")
-                self.populate()
-                return
-            self.window.after(100, poll)
-        threading.Thread(target=worker, daemon=True).start()
-        poll()
+        row = chosen[0]
+        catalog = []
+        for index in self.engine.scoped_indexes(self.folder, self.recursive.get()):
+            with closing(sqlite3.connect(index.path)) as db:
+                for source, title, text in db.execute("SELECT source,heading,content FROM docs"):
+                    entries = list(search.numbered_entries(source, title, text, self.reference_aliases))
+                    for number, name, body in entries or [("", title, text)]:
+                        catalog.append(dict(number=number, heading=name, content=body, source=source))
+        current = dict(row, number=row.get("reference_number", ""),
+                       heading=row.get("reference_title", row["heading"]))
+        if not current["number"]:
+            current["number"] = next((n for n, _, _ in search.numbered_entries(
+                row["source"], row["heading"], row["content"], self.reference_aliases)), "")
+        links, missing = search.connections(current, catalog, self.reference_aliases)
+        w = tk.Toplevel(self.window)
+        w.title("Related documents")
+        box = scrolledtext.ScrolledText(w, width=78, height=24, wrap="word", bg=PANEL, fg=TEXT, padx=14, pady=12)
+        box.pack(fill="both", expand=True)
+        box.insert("end", current["heading"] + "\n\n")
+        if missing:
+            box.insert("end", "Missing from this scope  ·  " + ", ".join(missing) + "\n\n")
+        for other in catalog:
+            if (current["number"] and current["number"] == other["number"] and
+                    row["source"] != other["source"] and row["content"] != other["content"]):
+                box.insert("end", "Same number · review " + other["source"] + "\n" +
+                           search.changes(row["content"], other["content"])[:1800] + "\n\n")
+        for i, (_, reason, other) in enumerate(links):
+            if other["source"] == row["source"] and other["heading"] == current["heading"]:
+                continue
+            tag = "jump" + str(i)
+            def jump(event, target=other):
+                self.query.set(target["number"] or target["heading"])
+                self.search()
+                w.destroy()
+            box.tag_configure(tag, foreground=MINT, underline=True)
+            box.tag_bind(tag, "<Button-1>", jump)
+            box.insert("end", reason + "  ·  ")
+            box.insert("end", other["number"] + " " + other["heading"] + "\n", tag)
+        if not links and not missing:
+            box.insert("end", "No cross-references or strong title overlap in this scope.")
+        box.configure(state="disabled")
+
+    def edit_search(self):
+        if self.query.get().strip() != self.last_query:
+            self.search()
+        selection = self.selected()
+        answer_editor(self.window, self.profile(), self.last_query, self.search,
+                      selection[0]["content"] if selection else "")
 
     def populate(self):
         self.tree.delete(*self.tree.get_children())
@@ -769,7 +1300,10 @@ class FolderBrowser:
         if self.busy or not self.tree.selection():
             return
         self.folder = self.nodes[self.tree.selection()[0]]
-        self.recursive.set(self.folder == self.root)
+        if getattr(self, "previous_folder", None) != self.folder:
+            self.recursive.set(self.folder == self.root)
+            self.previous_folder = self.folder
+        self.cloud_label()
         self.search()
 
     def search(self):
@@ -782,6 +1316,8 @@ class FolderBrowser:
         self.hits = self.engine.search(self.folder, self.last_query, self.recursive.get(), 200)
         for i, row in enumerate(self.hits):
             label = ("↗ " if row["reference"] else "") + str(row["depth"]) + "  ·  " + row["heading"]
+            if row.get("curated"):
+                label = ("Locked  ·  " if row["locked"] else "Custom  ·  ") + row["heading"]
             if "reference_number" in row:
                 label = row["reference_number"] + "  ·  " + row["reference_title"]
             if row["folder"] != self.folder:
@@ -829,6 +1365,9 @@ class FolderBrowser:
             self.status.set("Enter a question first.")
             return
         self.search()
+        if self.hits and self.hits[0].get("locked"):
+            self.status.set("Locked answer • AI bypassed")
+            return
         indexes = self.engine.scoped_indexes(self.folder, self.recursive.get())
         window = tk.Toplevel(self.window)
         window.title("Local model • " + self.folder.name)
@@ -838,6 +1377,7 @@ class FolderBrowser:
         box.tag_configure("meta", foreground=MINT)
         rows = [dict(r, content=r.get("snippet", r["content"])) for r in self.hits
                 if "reference_number" not in r and r.get("kind") not in ("Index", "Template")][:5]
+        rows = self.profile().assisted(self.last_query, [r for r in rows if not r.get("curated")])
         answer_in_tab(box, self.last_query, rows, local_provider(indexes, self.profile()), True)
 
     def selected(self):
@@ -855,7 +1395,7 @@ class FolderBrowser:
                 reference_line(self.box, row, 0, reward=lambda: self.credit(4))
             self.box.insert("end", row["heading"] + "\n", "heading")
             self.box.insert("end", str(row["folder"] / row["source"]) + "\n\n")
-            data = self.engine.picture(row)
+            data = None if row.get("curated") else self.engine.picture(row)
             if data:
                 from PIL import Image, ImageTk
                 image = Image.open(BytesIO(data))
@@ -915,7 +1455,7 @@ class FolderBrowser:
             self.transfer(list(map(Path, files)), self.folder)
 
     def copy(self):
-        sources = list(dict.fromkeys(r["folder"] / r["source"] for r in self.selected()))
+        sources = list(dict.fromkeys(r["folder"] / r["source"] for r in self.selected() if not r.get("curated")))
         if sources:
             name = filedialog.askdirectory(parent=self.window, initialdir=self.root,
                                            title=f"Copy {len(sources)} complete source files to…")
@@ -933,8 +1473,8 @@ class FolderBrowser:
             show_coverage(self.window, "\n".join(issues))
         self.rebuild()
 
-    def excerpt(self):
-        rows = self.selected()
+    def excerpt(self, blank=False):
+        rows = [dict(heading="", content="")] if blank else self.selected()
         if not rows:
             return
         w = tk.Toplevel(self.window)
@@ -952,7 +1492,7 @@ class FolderBrowser:
             if library:
                 target = self.library / ("note-"+uuid4().hex+".md")
             else:
-                file = filedialog.asksaveasfilename(parent=w, initialdir=self.root, defaultextension=".md",
+                file = filedialog.asksaveasfilename(parent=w, initialdir=self.folder, defaultextension=".md",
                         initialfile=re.sub(r'[<>:"/\\|?*]', "-", name)[:75]+".md", filetypes=[("Markdown","*.md")])
                 if not file:
                     return
@@ -983,7 +1523,7 @@ class FolderBrowser:
 
     def open_source(self):
         rows = self.selected()
-        if rows:
+        if rows and not rows[0].get("curated"):
             self.credit(4)
             path = rows[0]["folder"] / rows[0]["source"]
             if path.is_file() and not path.is_symlink():
@@ -1862,6 +2402,13 @@ class DeskIndex:
         self.box.tag_bind("star", "<Button-1>", self.star)
         self.box.bind("<Button-1>", self.read, add="+")
         self.learning = Relevance(folder.parent)
+        self.hub = SearchHub(root, home, folder,
+                             lambda q: self.learning.rank(q, self.index.lookup(q)), self.learning)
+        shortcuts = self.row()
+        self.button(shortcuts, "Quick search", self.hub.quick)
+        self.button(shortcuts, "Edit search", lambda: answer_editor(root, self.learning, self.query.get(), self.submit,
+                    self.displayed[0]["content"] if self.displayed else ""))
+        tk.Label(shortcuts, textvariable=self.hub.notice, bg=BG, fg=MINT).pack(side="left")
         self.cards = ResultCards(self.box, self.learning)
         self.zoom(0)
         self.index = Index(folder.parent / "passages.sqlite")
@@ -1969,6 +2516,9 @@ class DeskIndex:
         if not question:
             self.status.configure(text="Enter a question first.")
             return
+        if self.learning.journal.latest(self.learning.query_key(question))["locked"]:
+            self.switch("All")
+            return
         mode, provider = echo_provider(offline, model, online_answer)
         if model:
             provider = local_provider([self.index], self.learning)
@@ -1980,6 +2530,8 @@ class DeskIndex:
             def lookup(text):
                 return self.index.search(text, 20, evidence=True, pool=True)
             rows = self.learning.evidence(question, lookup, offline=offline)
+            if offline:
+                rows = self.learning.assisted(question, rows)
             answer_in_tab(page["box"], question, rows, provider, offline)
 
     def row(self):
@@ -2072,6 +2624,7 @@ class DeskIndex:
             return
         query = self.query.get().strip()
         rows = self.learning.rank(query, self.index.lookup(query, max(60, len(self.records)), neural=neural))
+        rows = self.learning.curate(query, rows)
         with closing(sqlite3.connect(self.folder.parent / "library.sqlite")) as db, db:
             saved = {(s, h): (seen or 0, star) for s, h, seen, star in db.execute("SELECT * FROM saved")}
         for name, tab in self.tabs.items():

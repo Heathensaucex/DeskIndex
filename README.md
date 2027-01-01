@@ -52,6 +52,58 @@ edit selected text into a new note. Folder search keeps its local caches
 separate from library chat. Removing a link changes the search scope but
 does not erase cached data. **Help** opens a longer guide on demand.
 
+### Quick search and overrides
+
+On Windows, press **Ctrl+Shift+Space** while DeskIndex is running. If
+another application owns the shortcut, use **Quick search** instead.
+Start with the selected folder's direct files or the active library when
+Search Indexer is closed. Press Enter, then **All folders** to search the
+configured root, descendants and linked directories. Double-click a result
+to copy its reference number or text. Escape closes the floating window.
+
+**Edit search** saves an answer for the exact query, ignoring case and
+repeated spaces. Each library and folder scope has separate versions.
+Select a previous version and save to restore it. Save empty text to reset.
+A locked answer replaces regular results and bypasses AI for that search.
+Unlock it separately before changing it. **Use as local AI example** lets
+offline answers draw on that correction for similar questions. Examples
+can also be added manually to an online advice preview before confirmation.
+This feature supplies context without retraining the model.
+
+### Folder monitoring and recovery
+
+With **Monitor** enabled, the app checks the active tree and links about
+every seven seconds, even after closing the folder browser. Disable it to
+refresh on opening Search Indexer or with **Refresh**. Use **New note** to
+write your own source. **Edit index** edits the searchable copy of one file.
+Select a section to change its title, keywords or text. Save creates a local
+version. Review changed source text with **Compare with source**. Select an
+older snapshot and save to restore that entire file's index. **Use current
+source** resumes indexing the original. Manual versions take precedence
+over new extractions until reset. These local SQLite snapshots retain text,
+including prior revisions. They cannot recover deleted originals or images.
+
+**Related** lists numbered references, backlinks, missing entries and
+possible topic relationships within the selected scope. Warnings about
+changed numbers or requirements and repeated identifiers are review hints.
+They cannot verify the meaning or authority of a document.
+
+### Optional cloud cleanup
+
+Cloud cleanup starts off. After the first scan, enable it separately for
+a trusted folder with **Auto cloud cleanup**. New and changed files directly
+in that folder can send their extracted text, including recognized screenshot
+text, to OpenAI through signed-in Codex without another prompt. Subfolders,
+images and saved examples are excluded. Only enable it for text you are
+authorized to share. It remains active after the folder window closes.
+Stop it in that folder or from Quick search. Changing roots or exiting
+also cancels future requests. Requests already sent cannot be recalled.
+
+The service can suggest keywords and identify clutter lines. Local checks
+protect numbers, warnings and large deletions. Incorrect omissions are
+still possible. Compare versions in **Edit index**. Failed requests leave
+the local extraction available.
+
 ## Documents and saved screenshots
 
 Choose **PDF / Word / Images** for PDF, DOCX, Google Docs web exports

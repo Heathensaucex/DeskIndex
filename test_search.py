@@ -20,6 +20,80 @@ class IndexTests(unittest.TestCase):
     def titles(self, query):
         return [row["heading"] for row in search_notes(self.records, query, self.folder)]
 
+    def test_answer_history_locks_and_examples(self):
+        from search import Relevance
+        profile = Relevance(self.folder)
+        q = "When to water basil seedlings"
+        key = profile.query_key(q)
+        first = profile.journal.save(key, "Check soil first", 0, locked=True, example=q)
+        self.assertEqual(profile.curate(q.upper(), [{}])[0]["content"], "Check soil first")
+        self.assertEqual(len(profile.curate(q, [{}])), 1)
+        self.assertEqual(profile.assisted("water basil seedlings", [])[0]["source"], "Personal example")
+        self.assertEqual(profile.assisted("never water basil seedlings", []), [])
+        self.assertFalse(Relevance(self.folder.parent).curate(q, []))
+        with self.assertRaises(ValueError):
+            profile.journal.save(key, "Overwrite", first, origin="Cloud")
+        with self.assertRaises(ValueError):
+            profile.journal.save(key, "Rewrite", first, unlock=True)
+        unlocked = profile.journal.save(key, "Check soil first", first, unlock=True)
+        with self.assertRaises(ValueError):
+            profile.journal.save(key, "Stale", first)
+        profile.journal.save(key, "", unlocked)
+        self.assertEqual(profile.curate(q, [{}]), [{}])
+        self.assertEqual(len(profile.journal.history(key)), 3)
+        self.assertFalse(profile.journal.examples())
+
+    def test_source_history_and_monitor(self):
+        import json
+        from search import FolderEngines, Journal
+        cache = self.folder.parent / "cache"
+        engine = FolderEngines(self.folder, cache).refresh()
+        self.assertTrue(engine.unchanged())
+        self.file.write_text("# Potting\nWater every 3 days.", encoding="utf8")
+        self.assertFalse(engine.unchanged())
+        engine.refresh()
+        journal = Journal(engine.indexes[self.folder].path)
+        key = "raw:" + self.file.name
+        original = journal.latest(key)
+        edited = json.loads(original["body"])
+        edited[0]["keywords"] = "terracotta"
+        item = "edit:" + self.file.name
+        saved = journal.save(item, json.dumps(edited), 0)
+        engine.refresh()
+        self.assertTrue(engine.search(self.folder, "terracotta"))
+        self.file.write_text("# Potting\nNever water on the first day.", encoding="utf8")
+        engine.refresh()
+        self.assertTrue(engine.warnings)
+        self.assertTrue(engine.search(self.folder, "terracotta"))
+        self.assertEqual(len(journal.history(key)), 3)
+        journal.save(item, "", saved)
+        engine.refresh()
+        self.assertFalse(engine.search(self.folder, "terracotta"))
+        self.assertIn("Never", engine.search(self.folder, "potting")[0]["content"])
+
+    def test_connections_and_conflicts(self):
+        from search import connections, changes
+        current = dict(number="0421", heading="Orchid care",
+                       content="Read Article 412 first.\nException in ref 538.")
+        prior = dict(number="00412", heading="Soil", content="Check drainage.")
+        other = dict(number="521", heading="Light", content="See article 421")
+        linked, missing = connections(current, [current, prior, other])
+        self.assertEqual([r[1] for r in linked], ["Possible prerequisite", "References this entry"])
+        self.assertEqual(missing, ["538"])
+        self.assertIn("Possible conflict", changes("Use 2 pots", "Never use 3 pots"))
+
+    def test_cleanup_protects_steps(self):
+        from search import compile_extraction
+        rows = [dict(content="Toolbar\nNever trim roots\nUse 3 pots\nSoil", heading="Garden")]
+        with patch("search.run_chatgpt", return_value='{"remove":[0,1,2],"keywords":["garden"]}'):
+            cleaned = compile_extraction(rows)
+        self.assertEqual(cleaned[0]["content"], "Never trim roots\nUse 3 pots\nSoil")
+        self.assertIn("Toolbar", rows[0]["content"])
+        with patch("search.run_chatgpt", return_value='{"remove":[10],"keywords":[]}'):
+            with self.assertRaises(ValueError):
+                compile_extraction(rows)
+
+
     def test_reference_search(self):
         from search import reference_query
         index = Index(self.folder.parent / "garden.sqlite")
