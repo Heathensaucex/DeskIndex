@@ -10,6 +10,32 @@ entirely offline. Results take you to a specific section or spreadsheet row.
 Echo Core can extract answers directly from your library. Local and online
 language models are optional.
 
+## Menus and navigation
+
+The first icon lists your open tabs. The arrows and **Alt+Left / Right**
+revisit searches without repeating online requests. **Ctrl+Tab** cycles
+through open tabs. Use **Search** to paste a query for offline search,
+quote an exact phrase, or find article references. **Ctrl+F** finds text
+inside the current results, including collapsed sections.
+
+**File** groups library and import actions. **Edit** includes clipboard
+commands and custom answers. **View** contains text size and saved views.
+**AI** contains neural search, training, document organization and answer
+providers. **Help** includes the guide and keyboard shortcuts.
+
+### Windows notification area
+
+With `pywin32` installed, **Options** has two independent preferences per
+library. **Minimize to system tray** hides the window on minimize.
+**Keep running in tray when closed** hides it on close. Both start off.
+Click the notification icon to restore, or right-click for Open, Quick
+search or Exit. Check the hidden icon area if necessary. If registration
+fails, DeskIndex keeps the window open.
+
+Monitoring, active training and previously authorized cloud cleanup can
+continue while hidden. Stop and save training before quitting. **Ctrl+Q**
+or **File → Exit DeskIndex** quits regardless of these settings.
+
 ## Find a reference first
 
 Search for **orchid article**, **orchid wiki** or **reference 412** to show
@@ -106,7 +132,7 @@ the local extraction available.
 
 ## Documents and saved screenshots
 
-Choose **PDF / Word / Images** for PDF, DOCX, Google Docs web exports
+Choose **File → Import PDF, Word or images** for PDF, DOCX, Google Docs web exports
 (a ZIP with one HTML page), PNG, JPEG, WebP, BMP, TIFF and GIF. For Google
 Docs, download a Word, PDF or zipped web export first. The app keeps a
 snapshot of the original file. It does not sync changes from Drive.
@@ -146,7 +172,7 @@ Closing the window discards pending decisions. Rescan to review them again.
 
 ## Organize a document
 
-Choose **Organize** to review a Markdown or plain text file section by
+Choose **AI → Organize document** to review a Markdown or plain text file section by
 section. The app flags identical bodies for review and suggests labels from
 the filename and headings. Adjust the category, type and priority, then
 choose which sections to keep. Priority helps order close search matches.
@@ -231,7 +257,7 @@ The first launch creates a small fictional field notebook. Try these queries:
 | `dowsill` | Substring matching inside windowsill |
 | `mint` | A title match outranks a passing mention |
 
-Press **Ctrl+L** to select the search and **Esc** to clear it. Click a section to add it to Recent. **A−** and **A+** change the reading size.
+Press **Ctrl+L** to select the search and **Esc** to clear it. Click a section to add it to Recent. Use **View** to change the reading size.
 
 ## Index your own files
 
@@ -403,7 +429,7 @@ The tests use temporary folders and fictional examples.
 
 ## Compile a guide with ChatGPT
 
-Select **Compile with ChatGPT** and choose text, Markdown, CSV, TSV or Excel
+Select **AI → Compile with ChatGPT** and choose text, Markdown, CSV, TSV or Excel
 files. Review the extracted text, including any spreadsheet values, and
 remove sensitive details. Confirm only if authorized to send it to OpenAI
 through Codex. This requires internet access and a ChatGPT sign-in in Codex.

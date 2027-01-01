@@ -535,6 +535,15 @@ Press Ctrl+Shift+Space on Windows or use Quick search. Search here checks only t
 
 Already imported notes? Use the main search field. Enter searches offline. Ctrl+Enter asks online Echo. The folder browser has its own offline search.
 """)
+    section("Menus", "Navigate and keep DeskIndex running", """
+The first icon lists open tabs. Use the arrows or Alt+Left and Alt+Right to revisit searches. Ctrl+Tab switches tabs. File includes imports, libraries and Exit. Edit has clipboard actions and your custom search editor. View changes the text size.
+
+Search can paste a query and search offline, quote the current query as a phrase, or look for numbered references. Press Ctrl+F to find text inside results. AI holds neural search, local training and document tools. F1 opens this guide.
+
+In Options on Windows, choose Minimize to system tray or Keep running in tray when closed. They start off and are saved independently for this library. If an icon is hidden, check the Windows notification area overflow. Click the tray icon to restore the window. Right-click for Quick search or Exit. File → Exit DeskIndex and Ctrl+Q fully quit.
+
+Hiding the window leaves background tasks running, including monitoring, training and any cloud cleanup you enabled. Stop and save training before quitting. Tray support requires pywin32.
+""")
     section("Editing", "Keep control of your answers and files", """
 Use Edit search to save your preferred answer. Insert result gives you a starting point. Save a locked version to show only that answer and bypass AI. Unlock it before changes. Select an earlier version and save to restore. Save empty text to reset. Spelling matters, capitalization and repeated spaces do not. Library, direct folder and subfolder-inclusive searches keep separate preferences.
 
@@ -590,7 +599,7 @@ For only a few lines, use Save excerpt. Edit the text, remove private details an
 A linked folder stays connected. A copy or excerpt is independent and will not receive later edits. Adding a file to a folder in the indexer writes to the actual folder, including when you select an external folder.
 """)
     section("Library", "Import and organize permanent notes", """
-Libraries opens or creates separate collections. Use the add or import controls to write a note, import a folder, or select documents. A library import creates a snapshot. Changes to the source do not automatically update that snapshot.
+File → Libraries opens or creates separate collections. Use File to write a note, import a folder, or select documents. A library import creates a snapshot. Changes to the source do not automatically update that snapshot.
 
 Supported sources include Markdown, plain text, CSV, TSV, Excel workbooks, Word documents, PDFs and common saved pictures. Download Google Docs as Word, PDF or a zipped web page. A cloud shortcut is not a document. The first spreadsheet row supplies column names. Image recognition can misread small characters. Check numbers, exceptions and tables against the original.
 
@@ -2196,12 +2205,428 @@ class ResultCards:
                 return
 
 
+class NotificationIcon:
+    """Run the Windows message loop separately. Only the Tk thread touches widgets."""
+    def __init__(self, title, icon):
+        from queue import SimpleQueue
+        self.title, self.icon = title, icon
+        self.events = SimpleQueue()
+        self.ready = threading.Event()
+        self.stopped = threading.Event()
+        self.error = self.hwnd = None
+        self.thread = threading.Thread(target=self.loop, daemon=True)
+
+    def start(self):
+        self.thread.start()
+        if not self.ready.wait(2):
+            raise RuntimeError("The notification area did not respond.")
+        if self.error:
+            raise self.error
+
+    def loop(self):
+        import win32api, win32con as c, win32gui as gui
+        instance = win32api.GetModuleHandle(None)
+        callback = c.WM_APP + 23
+        window = gui.WNDCLASS()
+        window.lpszClassName = "DeskIndex_" + uuid4().hex
+        window.hInstance = instance
+        window.lpfnWndProc = {callback: self.click, c.WM_CLOSE: self.quit,
+                              gui.RegisterWindowMessage("TaskbarCreated"): self.restart}
+        registered = added = False
+        try:
+            gui.RegisterClass(window)
+            registered = True
+            self.hwnd = gui.CreateWindow(window.lpszClassName, "", 0, 0, 0, 0, 0, 0, 0, instance, None)
+            self.data = (self.hwnd, 1, gui.NIF_ICON | gui.NIF_TIP | gui.NIF_MESSAGE,
+                         callback, self.icon or gui.LoadIcon(0, c.IDI_APPLICATION), self.title[:63])
+            gui.Shell_NotifyIcon(gui.NIM_ADD, self.data)
+            added = True
+            self.ready.set()
+            if not self.stopped.is_set():
+                gui.PumpMessages()
+        except Exception as error:
+            self.error = error
+        finally:
+            self.ready.set()
+            if not self.stopped.is_set():
+                self.events.put("restore")
+            if added:
+                try:
+                    gui.Shell_NotifyIcon(gui.NIM_DELETE, (self.hwnd, 1))
+                except gui.error:
+                    pass
+            if self.hwnd:
+                gui.DestroyWindow(self.hwnd)
+            if registered:
+                gui.UnregisterClass(window.lpszClassName, instance)
+
+    def stop(self):
+        import win32gui as gui, win32con as c
+        self.stopped.set()
+        if self.hwnd and self.thread.is_alive():
+            try:
+                gui.PostMessage(self.hwnd, c.WM_CLOSE, 0, 0)
+            except gui.error:
+                pass
+        self.thread.join(timeout=1)
+
+    def quit(self, *args):
+        import win32gui as gui
+        gui.PostQuitMessage(0)
+        return 0
+
+    def click(self, hwnd, message, wparam, event):
+        import win32con as c, win32gui as gui
+        if event == c.WM_LBUTTONUP:
+            self.events.put("restore")
+        elif event == c.WM_RBUTTONUP:
+            menu = gui.CreatePopupMenu()
+            try:
+                for i, label in enumerate(("Open DeskIndex", "Quick search", "Exit"), 1):
+                    gui.AppendMenu(menu, c.MF_STRING, i, label)
+                gui.SetForegroundWindow(hwnd)
+                x, y = gui.GetCursorPos()
+                chosen = gui.TrackPopupMenu(menu, c.TPM_RETURNCMD | c.TPM_RIGHTBUTTON, x, y, 0, hwnd, None)
+                if chosen:
+                    self.events.put(("restore", "quick", "exit")[chosen-1])
+                gui.PostMessage(hwnd, c.WM_NULL, 0, 0)
+            finally:
+                gui.DestroyMenu(menu)
+        return 0
+
+    def restart(self, *args):
+        import win32gui as gui
+        try:
+            gui.Shell_NotifyIcon(gui.NIM_ADD, self.data)
+        except gui.error:
+            self.events.put("restore")
+        return 0
+
+
+
+class TrayControl:
+    """Create the notification icon before hiding any windows."""
+    def __init__(self, root, folder, quick):
+        self.root, self.quick = root, quick
+        self.path = folder / "window-options.json"
+        self.icon = self.timer = None
+        self.hidden = []
+        self.pending = None
+        self.available = sys.platform == "win32"
+        try:
+            saved = json.loads(self.path.read_text(encoding="utf8"))
+        except (OSError, ValueError):
+            saved = {}
+        self.options = {key: tk.BooleanVar(root, self.available and isinstance(saved, dict)
+                                          and saved.get(key) is True) for key in ("minimize", "close")}
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        root.bind("<Unmap>", self.unmapped, add="+")
+        root.bind("<Destroy>", self.cleanup, add="+")
+
+    def save(self, key):
+        try:
+            if self.options[key].get():
+                import win32gui, win32con, win32api
+            temp = self.path.with_suffix("." + uuid4().hex + ".tmp")
+            temp.write_text(json.dumps({k: v.get() for k, v in self.options.items()}), encoding="utf8")
+            temp.replace(self.path)
+        except (ImportError, OSError) as error:
+            self.options[key].set(False)
+            messagebox.showerror("Tray options", f"Cannot save tray setting. Windows requires pywin32.\n{error}",
+                                 parent=self.root)
+
+    def close(self):
+        if self.options["close"].get():
+            self.hide()
+        else:
+            self.root.destroy()
+
+    def unmapped(self, event):
+        if event.widget == self.root and self.options["minimize"].get() and not self.pending:
+            def check():
+                self.pending = None
+                if self.root.state() == "iconic":
+                    self.hide()
+            self.pending = self.root.after(80, check)
+
+    def register(self):
+        import win32gui as gui, win32con as c
+        owner = gui.GetParent(self.root.winfo_id())
+        icon = gui.SendMessage(owner, c.WM_GETICON, 0, 0) if owner else 0
+        self.icon = NotificationIcon(self.root.title(), icon)
+        self.icon.start()
+        self.timer = self.root.after(100, self.poll)
+
+    def poll(self):
+        self.timer = None
+        if not self.icon.events.empty():
+            event = self.icon.events.get()
+            if event == "exit":
+                self.root.destroy()
+                return
+            if event == "restore":
+                self.restore()
+                return
+            self.quick()
+        self.timer = self.root.after(100, self.poll)
+
+
+    def hide(self):
+        if self.icon:
+            return
+        try:
+            self.register()
+        except Exception as error:
+            self.remove()
+            self.root.deiconify()
+            messagebox.showerror("Tray unavailable", f"DeskIndex will stay open.\n{error}", parent=self.root)
+            return
+        self.maximized = self.root.state() == "zoomed"
+        def windows(parent):
+            for child in parent.winfo_children():
+                if isinstance(child, tk.Toplevel) and child.state() != "withdrawn":
+                    yield child
+                    yield from windows(child)
+        self.hidden = list(windows(self.root))
+        for child in reversed(self.hidden):
+            child.withdraw()
+        self.root.withdraw()
+
+    def restore(self):
+        self.root.deiconify()
+        if getattr(self, "maximized", False):
+            self.root.state("zoomed")
+        for child in self.hidden:
+            if child.winfo_exists():
+                child.deiconify()
+        self.hidden.clear()
+        self.root.lift()
+        self.root.focus_force()
+        self.remove()
+
+    def remove(self):
+        if self.timer:
+            self.root.after_cancel(self.timer)
+            self.timer = None
+        if self.icon:
+            self.icon.stop()
+            self.icon = None
+
+
+    def cleanup(self, event):
+        if event.widget == self.root:
+            if self.pending:
+                self.root.after_cancel(self.pending)
+            self.remove()
+
+
+
+class DesktopBar:
+    """Shared menu and navigation for both desktop layouts."""
+    def __init__(self, root, before, tabs, entry, output, hub, profile, *,
+                 files, views, edit, submit, zoom, neural, train, help_page, home=None):
+        self.root, self.tabs, self.entry = root, tabs, entry
+        self.output, self.submit = output, submit
+        self.home = home or (lambda: None)
+        self.tray = TrayControl(root, profile.path.parent, hub.quick)
+        self.frame = tk.Frame(root, bg=BG, highlightthickness=0)
+        self.frame.pack(before=before, fill="x", pady=(0, 5))
+        self.menus = {}
+        style = dict(bg=BG, fg=TEXT, activebackground=PANEL, activeforeground=MINT,
+                     relief="flat", bd=0, padx=8, pady=5, font=("Segoe UI", 10))
+        def menu(label):
+            button = tk.Menubutton(self.frame, text=label, **style)
+            popup = tk.Menu(button, tearoff=False, bg=PANEL, fg=TEXT, activebackground=MINT, activeforeground=BG)
+            button.configure(menu=popup)
+            button.pack(side="left")
+            self.menus[label] = popup
+            return popup
+
+        def add(target, label, command, accelerator=""):
+            if isinstance(command, tk.Menu):
+                target.add_cascade(label=label, menu=command)
+            else:
+                target.add_command(label=label, command=command, accelerator=accelerator)
+
+        switch = menu("◫")
+        def populate():
+            switch.delete(0, "end")
+            add(switch, "New search", lambda: tabs.open(None), "Ctrl+T")
+            switch.add_separator()
+            for key in reversed(tabs.pages):
+                title = " / ".join(key) if key else "Search"
+                add(switch, ("✓  " if key == tabs.active else "    ") + title[:80],
+                    lambda k=key: tabs.open(k))
+        switch.configure(postcommand=populate)
+        self.back = tk.Button(self.frame, text="‹", command=lambda: tabs.travel(-1), **style)
+        self.forward = tk.Button(self.frame, text="›", command=lambda: tabs.travel(1), **style)
+        for arrow in (self.back, self.forward):
+            arrow.configure(font=("Segoe UI", 15), pady=0, width=2, disabledforeground="#576273")
+            arrow.pack(side="left")
+        tabs.changed = self.update_arrows
+        self.update_arrows()
+        file = menu("File")
+        add(file, "New search", lambda: tabs.open(None), "Ctrl+T")
+        add(file, "Close tab", tabs.close, "Ctrl+W")
+        file.add_separator()
+        for label, action in files:
+            add(file, label, action)
+        file.add_separator()
+        add(file, "Exit DeskIndex", root.destroy, "Ctrl+Q")
+        editing = menu("Edit")
+        for label, event, shortcut in (("Cut","Cut","X"), ("Copy","Copy","C"),
+                                       ("Paste","Paste","V"), ("Select all","SelectAll","A")):
+            add(editing, label, lambda name=event: self.dispatch(name), "Ctrl+" + shortcut)
+        editing.add_separator()
+        add(editing, "Edit this search…", lambda: self.main_action(edit))
+        view = menu("View")
+        add(view, "Back", lambda: tabs.travel(-1), "Alt+Left")
+        add(view, "Forward", lambda: tabs.travel(1), "Alt+Right")
+        add(view, "Next tab", self.next_tab, "Ctrl+Tab")
+        view.add_separator()
+        for label, action in views:
+            add(view, label, action)
+        view.add_separator()
+        for label, delta, symbol in (("Larger text",1,"+"), ("Smaller text",-1,"−"), ("Reset text",0,"0")):
+            add(view, label, lambda step=delta: self.main_action(lambda: zoom(step)), "Ctrl+" + symbol)
+        search_menu = menu("Search")
+        add(search_menu, "Focus search", self.focus, "Ctrl+L")
+        add(search_menu, "Quick search", hub.quick, "Ctrl+Shift+Space")
+        add(search_menu, "Paste and search offline", self.paste_search)
+        add(search_menu, "Search as exact phrase", lambda: self.transform(True))
+        add(search_menu, "Find article references", lambda: self.transform(False))
+        search_menu.add_separator()
+        add(search_menu, "Find in results…", self.find, "Ctrl+F")
+        add(search_menu, "Search insights", lambda: insights_window(root, profile))
+        ai = menu("AI")
+        add(ai, "Neural search…", neural)
+        add(ai, "Train local LLM…", train)
+        options = menu("Options")
+        options.add_checkbutton(label="Monitor indexed folders", variable=hub.monitor, command=hub.toggle)
+        options.add_separator()
+        for key, label in (("minimize", "Minimize to system tray"), ("close", "Keep running in tray when closed")):
+            options.add_checkbutton(label=label, variable=self.tray.options[key],
+                                    state="normal" if self.tray.available else "disabled",
+                                    command=lambda k=key: self.tray.save(k))
+        help_menu = menu("Help")
+        add(help_menu, "DeskIndex guide", help_page, "F1")
+        add(help_menu, "Keyboard shortcuts", self.shortcuts)
+        tk.Label(self.frame, textvariable=hub.notice, bg=BG, fg="#a4b4ca", width=1,
+                 anchor="e", padx=6, font=("Segoe UI", 9)).pack(side="right", fill="x", expand=True)
+        for sequence, fn in (("<Alt-Left>", lambda: tabs.travel(-1)), ("<Alt-Right>", lambda: tabs.travel(1)),
+                             ("<Control-Tab>", self.next_tab), ("<Control-f>", self.find),
+                             ("<Control-q>", root.destroy), ("<F1>", help_page)):
+            root.bind(sequence, lambda e, action=fn: self.run(action), add="+")
+
+    @staticmethod
+    def run(action):
+        action()
+        return "break"
+
+    def main_action(self, action):
+        self.home()
+        action()
+
+    def update_arrows(self):
+        self.back.configure(state="normal" if self.tabs.cursor > 0 else "disabled")
+        self.forward.configure(state="normal" if self.tabs.cursor+1 < len(self.tabs.history) else "disabled")
+
+    def next_tab(self):
+        keys = list(self.tabs.pages)
+        if keys:
+            self.tabs.open(keys[(keys.index(self.tabs.active)+1) % len(keys)])
+
+    def dispatch(self, name):
+        target = self.root.focus_get()
+        if isinstance(target, (tk.Entry, tk.Text)) or (target and target.winfo_class() == "TEntry"):
+            target.event_generate("<<" + name + ">>")
+
+    def focus(self):
+        self.home()
+        self.entry.focus_set()
+        self.entry.selection_range(0, "end")
+
+    def paste_search(self):
+        try:
+            text = self.root.clipboard_get().strip()
+        except tk.TclError:
+            return
+        if text:
+            self.replace(" ".join(text.splitlines()))
+
+    def replace(self, text):
+        self.focus()
+        self.entry.delete(0, "end")
+        self.entry.insert(0, text)
+        self.submit()
+
+    def transform(self, phrase):
+        text = self.entry.get().strip().strip('"')
+        if text:
+            self.replace(f'"{text}"' if phrase else "article " + text)
+        else:
+            self.focus()
+
+    def find(self):
+        self.home()
+        box = self.output()
+        window = tk.Toplevel(self.root)
+        window.title("Find in results")
+        window.transient(self.root)
+        window.configure(bg=BG, padx=10, pady=10)
+        field = tk.Entry(window, width=30, font=("Segoe UI", 11))
+        field.pack(side="left", ipady=3)
+        status = tk.StringVar(window)
+        box.tag_configure("found", background=MINT, foreground=BG)
+        def locate():
+            if not box.winfo_exists():
+                window.destroy()
+                return
+            value = field.get()
+            old = box.tag_ranges("found")
+            box.tag_remove("found", "1.0", "end")
+            if not value:
+                return
+            pos = box.search(value, old[-1] if old else "1.0", nocase=True, elide=True)
+            status.set("" if pos else "No match")
+            if pos:
+                cards = getattr(box, "cards", None)
+                if cards:
+                    for i, card in enumerate(cards.cards):
+                        if box.compare(card["start"], "<=", pos) and box.compare(pos, "<", card["end"]):
+                            cards.expand(i, True)
+                            break
+                box.tag_add("found", pos, f"{pos}+{len(value)}c")
+                box.tag_raise("found")
+                box.see(pos)
+        def dismiss():
+            if box.winfo_exists():
+                box.tag_remove("found", "1.0", "end")
+            window.destroy()
+        tk.Button(window, text="Next", command=locate).pack(side="left", padx=6)
+        tk.Label(window, textvariable=status, bg=BG, fg=MINT).pack(side="left")
+        window.protocol("WM_DELETE_WINDOW", dismiss)
+        window.bind("<Escape>", lambda event: dismiss())
+        field.bind("<Return>", lambda event: locate())
+        field.focus_set()
+
+    def shortcuts(self):
+        show_coverage(self.root, "Ctrl+L    Focus search\nCtrl+T    New search\nCtrl+W    Close tab\n"
+                      "Ctrl+Tab    Next tab\nAlt+Left / Right    Back / forward\nCtrl+F    Find in results\n"
+                      "Ctrl+Shift+Space    Quick search on Windows\nCtrl+Enter    Ask online Echo\n"
+                      "Ctrl+Q    Exit, including tray mode\nF1    Open Help", "Keyboard shortcuts")
+
+
+
 class SearchTabs:
     """Keep the live search and submitted results in one window."""
     def __init__(self, parent, activate):
         self.activate = activate
         self.pages = {}
         self.active = None
+        self.history = []
+        self.cursor = -1
+        self.changed = lambda: None
         self.bar = tk.Frame(parent, bg=BG)
         self.bar.pack(fill="x", pady=3)
         for label, command in [("+ New", lambda: self.open(None)), ("Close", self.close)]:
@@ -2214,7 +2639,17 @@ class SearchTabs:
         self.strip = tk.Frame(self.bar, bg=BG)
         self.strip.pack(fill="x", expand=True)
 
-    def open(self, key):
+    def travel(self, step):
+        position = self.cursor + step
+        if 0 <= position < len(self.history):
+            self.cursor = position
+            self.open(self.history[position], visiting=True)
+
+    def open(self, key, *, visiting=False):
+        if not visiting and (not self.history or self.history[self.cursor] != key):
+            self.history[self.cursor+1:] = [key]
+            self.history = self.history[-100:]
+            self.cursor = len(self.history)-1
         if key is None:
             self.pages.get(None, {}).pop("topic", None)
             self.pages.get(None, {}).pop("scope", None)
@@ -2236,6 +2671,7 @@ class SearchTabs:
                           ).pack(side="left", fill="x", expand=True, padx=1)
         page = self.pages[key]
         self.activate(key, page)
+        self.changed()
         return page
 
     def question(self, mode, text, scope=None):
@@ -2260,12 +2696,20 @@ class SearchTabs:
             return
         keys = list(self.pages)
         page = self.pages.pop(key)
+        self.cursor = sum(item != key for item in self.history[:self.cursor]) - 1
+        self.history = [item for item in self.history if item != key]
+        if 0 <= self.cursor < len(self.history)-1 and self.history[self.cursor] == self.history[self.cursor+1]:
+            del self.history[self.cursor+1]
         if "box" in page:
             box = page["box"]
             if getattr(box, "reply_timer", None):
                 box.after_cancel(box.reply_timer)
             getattr(box, "frame", box).destroy()
-        self.open(keys[keys.index(key)-1])
+        if self.cursor >= 0:
+            self.open(self.history[self.cursor], visiting=True)
+        else:
+            self.history.clear()
+            self.open(keys[keys.index(key)-1])
 
 
 def confirm_online(parent, home):
@@ -2330,6 +2774,7 @@ def answer_in_tab(box, question, rows, provider, offline):
 class DeskIndex:
     def __init__(self, root, folder, name='Default'):
         self.root, self.folder = root, folder
+        self.name = name
         root.title(f"DeskIndex - {name}")
         root.geometry("860x640")
         root.minsize(460, 360)
@@ -2347,18 +2792,10 @@ class DeskIndex:
             db.execute("CREATE TABLE IF NOT EXISTS saved(source, title, seen, star DEFAULT 0, PRIMARY KEY(source,title))")
         header = self.row()
         home = folder.parent if name == "Default" else folder.parents[2]
-        picker = tk.Menubutton(header, text="Libraries", bg=PANEL, fg=MINT, padx=8)
-        picker.configure(menu=library_menu(picker, home, name))
-        picker.pack(side="right")
         self.documents = Documents(folder)
-        self.button(header, "Reload", self.reload, "right")
-        self.button(header, "Help", lambda: show_help(root), "right")
-        self.button(header, "Train LLM", lambda: training_window(root, [self.index], self.learning,
-                    self.root.title(), lambda: search_coach(root, self.query.get(),
-                    self.index.search(self.query.get()), self.learning, self.submit)), "right")
-        self.button(header, "Search Indexer", lambda: FolderBrowser(root, home, folder, self.after_import), "right")
-        self.button(header, "A+", lambda: self.zoom(1), "right")
-        self.button(header, "A−", lambda: self.zoom(-1), "right")
+        open_index = lambda: FolderBrowser(root, home, folder, self.after_import)
+        self.button(header, "Quick search", lambda: self.hub.quick(), "right")
+        self.button(header, "Search Indexer", open_index, "right")
         tk.Label(header, text="DeskIndex", font=("Segoe UI", 19, "bold"),
                  fg=TEXT, bg=BG).pack(side="left")
         entry = tk.Entry(root, textvariable=self.query, font=("Segoe UI", 14),
@@ -2372,16 +2809,10 @@ class DeskIndex:
         for name in ("All", "Favorites", "Recent"):
             self.tabs[name] = self.button(nav, name, lambda n=name: self.switch(n))
         self.button(nav, "Categories", lambda: topic_browser(root, group_topics(self.records)))
-        self.button(nav, "Coverage", self.coverage)
-        self.button(nav, "Insights", lambda: insights_window(root, self.learning))
-        self.button(nav, "Organize…", lambda: organize_file(root, self.folder, self.after_import, self.records))
-        self.button(nav, "Import folder…", lambda: import_folder(root, self.folder, self.after_import, self.records))
-        self.button(nav, "PDF / Word / Images…", lambda: import_visuals(root, self.folder, self.after_import, self.records))
+        self.button(nav, "+ Note", self.compose, "right")
         actions = self.row()
-        self.button(actions, "+ Note", self.compose)
-        self.button(actions, "Import files", self.import_files)
-        self.button(actions, "Neural search", lambda: self.neural.configure())
-        self.button(actions, "Compile with ChatGPT", lambda: compile_files(root, self.folder, self.after_import))
+        self.button(actions, "Search", self.submit)
+        self.button(actions, "Edit search", self.edit_current)
         self.button(actions, "Local model", lambda: self.ask(offline=True, model=True), "right")
         self.button(actions, "Offline Echo", lambda: self.ask(offline=True), "right")
         self.button(actions, "Ask Echo", self.ask, "right")
@@ -2404,12 +2835,31 @@ class DeskIndex:
         self.learning = Relevance(folder.parent)
         self.hub = SearchHub(root, home, folder,
                              lambda q: self.learning.rank(q, self.index.lookup(q)), self.learning)
-        shortcuts = self.row()
-        self.button(shortcuts, "Quick search", self.hub.quick)
-        self.button(shortcuts, "Edit search", lambda: answer_editor(root, self.learning, self.query.get(), self.submit,
-                    self.displayed[0]["content"] if self.displayed else ""))
-        tk.Label(shortcuts, textvariable=self.hub.notice, bg=BG, fg=MINT).pack(side="left")
-        self.cards = ResultCards(self.box, self.learning)
+        self.cards = self.box.cards = ResultCards(self.box, self.learning)
+        self.toolbar = DesktopBar(root, header, self.results, entry, self.visible_output, self.hub, self.learning,
+            files=[("New note…", self.compose), ("Import files…", self.import_files),
+                   ("Import folder…", lambda: import_folder(root, folder, self.after_import, self.records)),
+                   ("Import PDF, Word or images…", lambda: import_visuals(root, folder, self.after_import, self.records)),
+                   ("Libraries", library_menu(root, home, self.name)), ("Search Indexer", open_index),
+                   ("Reload notes", self.reload)],
+            views=[("Favorites", lambda: self.switch("Favorites")), ("Recent", lambda: self.switch("Recent")),
+                   ("Categories", lambda: topic_browser(root, group_topics(self.records))), ("Coverage", self.coverage)],
+            edit=self.edit_current, submit=self.submit, zoom=self.zoom, neural=lambda: self.neural.configure(),
+            train=lambda: training_window(root, [self.index], self.learning, root.title(),
+                lambda: search_coach(root, self.query.get(), self.index.search(self.query.get()), self.learning, self.submit)),
+            help_page=lambda: show_help(root))
+        ai = self.toolbar.menus["AI"]
+        ai.add_command(label="Offline Echo", command=lambda: self.ask(offline=True))
+        ai.add_command(label="Local model", command=lambda: self.ask(offline=True, model=True))
+        ai.add_command(label="Ask Echo online", command=self.ask)
+        ai.add_separator()
+        ai.add_command(label="Organize document…", command=lambda: organize_file(
+            root, folder, self.after_import, self.records))
+        ai.add_command(label="Compile with ChatGPT…", command=lambda: compile_files(root, folder, self.after_import))
+        for key, delta in (("equal", 1), ("plus", 1), ("minus", -1), ("0", 0)):
+            root.bind(f"<Control-{key}>", lambda e, step=delta: self.zoom(step))
+        root.update_idletasks()
+        root.minsize(max(bar.winfo_reqwidth() for bar in (self.toolbar.frame, header, nav, actions))+48, 395)
         self.zoom(0)
         self.index = Index(folder.parent / "passages.sqlite")
         self.index.learning = self.learning
@@ -2425,6 +2875,13 @@ class DeskIndex:
         self.watch_timer = root.after(3000, self.watch)
         root.bind("<Destroy>", lambda event: root.after_cancel(self.watch_timer)
                   if event.widget == root else None, add="+")
+
+    def visible_output(self):
+        return self.results.pages.get(self.results.active, {}).get("box", self.box)
+
+    def edit_current(self):
+        answer_editor(self.root, self.learning, self.query.get(), self.submit,
+                      self.displayed[0]["content"] if self.displayed else "")
 
     def compose(self):
         window = tk.Toplevel(self.root)
@@ -2547,7 +3004,7 @@ class DeskIndex:
         return widget
 
     def zoom(self, step):
-        self.size = min(20, max(10, self.size + step))
+        self.size = min(20, max(10, self.size + step)) if step else 12
         if hasattr(self, "results"):
             for page in self.results.pages.values():
                 if "box" in page:
@@ -2582,7 +3039,7 @@ class DeskIndex:
             if self.results.active:
                 text = self.query.get()
                 previous = self.results.pages[self.results.active]
-                draft = self.results.open(None)
+                draft = self.results.open(None, visiting=True)
                 draft.update(topic=previous.get("topic"), scope=previous.get("scope"))
                 self.restoring = True
                 self.query.set(text)

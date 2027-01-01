@@ -827,6 +827,60 @@ class IndexTests(unittest.TestCase):
                 app.ask()
                 answer.assert_not_called()
 
+    def test_toolbar_and_navigation(self):
+        import tkinter as tk
+        from deskindex import DeskIndex
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("Desktop unavailable")
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        app = DeskIndex(root, self.folder)
+        toolbar = app.toolbar
+        for category in ("File", "Edit", "View", "Search", "AI", "Options", "Help"):
+            self.assertIn(category, toolbar.menus)
+        toolbar.replace("tripod")
+        toolbar.replace("bicycle")
+        toolbar.back.invoke()
+        self.assertEqual(app.query.get(), "tripod")
+        toolbar.forward.invoke()
+        self.assertEqual(app.query.get(), "bicycle")
+        toolbar.back.invoke()
+        toolbar.transform(True)
+        self.assertEqual(app.query.get(), '"tripod"')
+        self.assertEqual(toolbar.forward["state"], "disabled")
+        app.results.close()
+        self.assertEqual(app.query.get(), "tripod")
+        toolbar.transform(False)
+        self.assertEqual(app.query.get(), "article tripod")
+        with patch.object(root, "clipboard_get", return_value="mint leaves"):
+            toolbar.paste_search()
+        self.assertEqual(app.query.get(), "mint leaves")
+
+    def test_tray_defaults_and_failure(self):
+        import tkinter as tk
+        from deskindex import TrayControl
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("Desktop unavailable")
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        tray = TrayControl(root, self.folder, lambda: None)
+        self.assertFalse(any(v.get() for v in tray.options.values()))
+        tray.options["close"].set(True)
+        with patch.object(tray, "register", side_effect=OSError("No tray")), patch.object(
+                root, "deiconify") as restore, patch("deskindex.messagebox.showerror") as warning:
+            tray.close()
+            restore.assert_called_once()
+            warning.assert_called_once()
+        tray.options["close"].set(False)
+        with patch.object(root, "destroy") as exit_app:
+            tray.close()
+            exit_app.assert_called_once()
+
+
     def test_background_tabs(self):
         import tkinter as tk
         from deskindex import DeskIndex
